@@ -288,6 +288,18 @@ export async function startDesktopAppInstance(opts = {}) {
       return;
     }
 
+    // Serve bundled BPS1 Co-op patch from patches/
+    if (url.pathname.startsWith('/patches/')) {
+      const rel = url.pathname.slice('/patches/'.length);
+      const patchesDir = path.join(ROOT_DIR, 'patches');
+      const safePath = path.resolve(patchesDir, rel);
+      if (safePath.startsWith(patchesDir) && fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        fs.createReadStream(safePath).pipe(res);
+        return;
+      }
+    }
+
     // Serve GPL-2.0 DeSmuME WASM core files from src/core/desmume/
     if (url.pathname.startsWith('/core/')) {
       const rel = url.pathname.slice('/core/'.length);

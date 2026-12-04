@@ -11,5 +11,5 @@ runtime/
 artifacts/
 ios-app/build/
 ios-app/Payload/
-ios-app/*.ipa
+*.ipa
 ios-app/WebBundle/

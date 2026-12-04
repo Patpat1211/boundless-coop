@@ -206,16 +206,93 @@ document.getElementById('btnAutoLoadRom').addEventListener('click', async () => 
   });
 });
 
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32Subarray(u8, start, len) {
+  let c = 0xffffffff;
+  const end = start + len;
+  for (let i = start; i < end; i++) {
+    c = CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
+  try {
+    const res = await fetch('/patches/boundless-black-2-v1.0.8-coop.bps');
+    if (!res.ok) return false;
+    const patch = new Uint8Array(await res.arrayBuffer());
+    if (patch.byteLength < 19 || patch[0] !== 0x42 || patch[1] !== 0x50 || patch[2] !== 0x53 || patch[3] !== 0x31) {
+      return false;
+    }
+    const dv = new DataView(patch.buffer, patch.byteOffset, patch.byteLength);
+    const expectedSrcCrc = dv.getUint32(patch.byteLength - 12, true);
+    let pos = 4;
+    const dec = () => {
+      let data = 0, shift = 1;
+      while (true) {
+        const x = patch[pos++];
+        data += (x & 0x7f) * shift;
+        if (x & 0x80) break;
+        shift *= 128;
+        data += shift;
+      }
+      return data;
+    };
+    const srcSize = dec();
+    const dstSize = dec();
+    if (srcSize !== totalSize || dstSize !== totalSize) return false;
+    const metaLen = dec();
+    pos += metaLen;
+
+    const actualCrc = crc32Subarray(core.HEAPU8, romPtr, totalSize);
+    if (actualCrc !== expectedSrcCrc) return false; // Already patched or custom ROM
+
+    let outOff = 0;
+    const endActions = patch.byteLength - 12;
+    while (pos < endActions) {
+      const act = dec();
+      const cmd = act & 3;
+      const len = (act >>> 2) + 1;
+      if (cmd === 0) {
+        outOff += len;
+      } else if (cmd === 1) {
+        core.HEAPU8.set(patch.subarray(pos, pos + len), romPtr + outOff);
+        pos += len;
+        outOff += len;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 document.getElementById('romFileInput').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
+  let patchedInPlace = false;
   await loadRomFromStreamOrFile(file.name, file.size, async (core, romPtr) => {
     const CHUNK = 16 * 1024 * 1024;
     for (let pos = 0; pos < file.size; pos += CHUNK) {
       const ab = await file.slice(pos, Math.min(pos + CHUNK, file.size)).arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + pos);
     }
+    patchedInPlace = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
   });
+  if (patchedInPlace) {
+    document.getElementById('romStatusText').textContent = `Đang chạy: ${file.name} (Đã tự vá bản Co-op BPS · 0 MB RAM phụ).`;
+  }
 });
 
 // --- Independent .sav / .dsv Import & Export (Delta iPhone Compatible) ---
