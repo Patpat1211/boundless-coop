@@ -5,199 +5,247 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Boundless Black 2 Co-op (LAN / VPN / Port-Forward)</title>
+  <title>Boundless Black 2 Co-op</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div id="appRoot" class="app-shell">
-    <!-- Top Compact Bar -->
-    <header class="top-bar">
-      <div class="brand">
-        <span class="brand-dot" id="netDot"></span>
-        <span class="brand-title">Boundless Black 2 <strong>Co-op</strong></span>
-        <span class="badge-pill" id="roomPill">Solo · Offline</span>
-      </div>
-      <div class="top-actions">
-        <select id="shaderSelect" title="Chế độ Shader 2D">
-          <option value="crisp">Shader: Nét (Crisp 2D)</option>
-          <option value="glow">Shader: Glow nhẹ</option>
-          <option value="off">Shader: Tắt (Gốc)</option>
-        </select>
-        <select id="speedSelect" title="Tốc độ game">
-          <option value="1">1x</option>
-          <option value="2">2x</option>
-          <option value="3">3x</option>
-        </select>
-        <button id="btnAudio" class="btn-sm">🔇 Âm thanh</button>
-        <button id="btnTogglePanel" class="btn-sm btn-primary">👥 Phòng Co-op</button>
+  <div id="appRoot" class="handheld-shell">
+    <!-- Ultra-Slim Handheld Top HUD Strip -->
+    <header class="hud-bar">
+      <button id="btnRoomQuick" class="hud-room-pill" type="button">
+        <span class="net-dot" id="netDot"></span>
+        <span id="roomPill">Solo · Offline</span>
+      </button>
+
+      <div class="hud-QuickBtns">
+        <button id="btnFastForward" class="hud-chip" type="button" title="Tăng tốc (1x / 2x / 3x)">⏩ 1x</button>
+        <button id="btnAudio" class="hud-chip" type="button" title="Bật/Tắt âm thanh">🔇</button>
+        <button id="btnLayoutSwap" class="hud-chip landscape-only" type="button" title="Đổi kiểu màn hình ngang">🖥️</button>
+        <button id="btnTogglePanel" class="hud-chip hud-chip-primary" type="button">☰ Menu / Co-op</button>
       </div>
     </header>
 
-    <main class="workspace">
-      <!-- Dual DS Stage + Mobile Touch Controls -->
-      <section class="ds-stage-wrap">
-        <div class="ds-screens" id="dsScreens">
-          <div class="screen-box top-screen-box">
-            <canvas id="topCanvas" width="256" height="192"></canvas>
-            <canvas id="spriteOverlayCanvas" width="256" height="192"></canvas>
-            <div id="hudLocationTag" class="hud-tag hidden">Aspertia City</div>
-          </div>
-          <div class="screen-box bot-screen-box">
-            <canvas id="bottomCanvas" width="256" height="192"></canvas>
+    <!-- Floating Co-op Toast / Invite Banner (Visible even when Menu is closed!) -->
+    <div id="floatingInviteToast" class="floating-toast hidden"></div>
+
+    <!-- Main Nintendo DS Dual-Screen Stage -->
+    <main class="console-stage" id="consoleStage">
+      <div class="ds-screens" id="dsScreens">
+        <div class="screen-frame top-screen-box">
+          <canvas id="topCanvas" width="256" height="192"></canvas>
+          <canvas id="spriteOverlayCanvas" width="256" height="192"></canvas>
+          <div id="hudLocationTag" class="hud-loc-tag hidden">Aspertia City</div>
+
+          <!-- Empty State Quick-Start Overlay before ROM loads -->
+          <div id="bootWelcomeOverlay" class="boot-overlay">
+            <div class="boot-card">
+              <div class="boot-badge">NINTENDO DS · CO-OP EDITION</div>
+              <h2>Boundless Black 2</h2>
+              <p>Hỗ trợ 2P Double &amp; 3P Triple qua Wi-Fi, VPN hoặc Mở Port</p>
+              <button id="btnQuickStartRom" class="boot-btn-primary" type="button">▶ Chơi Ngay (Nạp từ thư mục App)</button>
+              <label class="boot-btn-secondary">
+                📂 Chọn file .nds từ máy
+                <input type="file" id="romFileInputQuick" accept=".nds" hidden />
+              </label>
+            </div>
           </div>
         </div>
 
-        <!-- On-Screen Touch Controls for iPhone / Mobile -->
-        <div class="touch-pad" id="touchPad">
-          <div class="touch-left">
-            <button class="sh-btn" data-key="L">L</button>
-            <div class="dpad">
-              <button class="d-btn d-up" data-key="UP">▲</button>
-              <button class="d-btn d-left" data-key="LEFT">◀</button>
-              <button class="d-btn d-right" data-key="RIGHT">▶</button>
-              <button class="d-btn d-down" data-key="DOWN">▼</button>
-            </div>
-            <div class="meta-btns">
-              <button class="m-btn" data-key="SELECT">SELECT</button>
-              <button class="m-btn" data-key="START">START</button>
+        <div class="hinge-line"></div>
+
+        <div class="screen-frame bot-screen-box">
+          <canvas id="bottomCanvas" width="256" height="192"></canvas>
+        </div>
+      </div>
+
+      <!-- Ergonomic Handheld Controller Deck (Multi-Touch Vector D-Pad + Diamond ABXY) -->
+      <section class="controller-deck" id="controllerDeck">
+        <!-- Left Shoulder + 8-Way Sliding D-Pad + Start/Select -->
+        <div class="pad-side pad-left">
+          <button class="shoulder-btn" data-pad-btn="L" type="button">L</button>
+
+          <div class="dpad-zone" id="dpadZone" aria-label="D-Pad">
+            <div class="dpad-cross">
+              <div class="dpad-arm arm-up" id="visUp"><span>▲</span></div>
+              <div class="dpad-arm arm-left" id="visLeft"><span>◀</span></div>
+              <div class="dpad-center"></div>
+              <div class="dpad-arm arm-right" id="visRight"><span>▶</span></div>
+              <div class="dpad-arm arm-down" id="visDown"><span>▼</span></div>
             </div>
           </div>
 
-          <div class="touch-right">
-            <button class="sh-btn" data-key="R">R</button>
-            <div class="abxy">
-              <button class="act-btn btn-x" data-key="X">X</button>
-              <button class="act-btn btn-y" data-key="Y">Y</button>
-              <button class="act-btn btn-a" data-key="A">A</button>
-              <button class="act-btn btn-b" data-key="B">B</button>
-            </div>
+          <div class="system-pills">
+            <button class="sys-pill" data-pad-btn="SELECT" type="button">SELECT</button>
+            <button class="sys-pill" data-pad-btn="START" type="button">START</button>
+          </div>
+        </div>
+
+        <!-- Right Shoulder + Ergonomic Diamond ABXY -->
+        <div class="pad-side pad-right">
+          <button class="shoulder-btn" data-pad-btn="R" type="button">R</button>
+
+          <div class="abxy-zone" id="abxyZone" aria-label="ABXY">
+            <div class="face-btn face-x" data-abxy="X" id="visX">X</div>
+            <div class="face-btn face-y" data-abxy="Y" id="visY">Y</div>
+            <div class="face-btn face-a" data-abxy="A" id="visA">A</div>
+            <div class="face-btn face-b" data-abxy="B" id="visB">B</div>
+          </div>
+
+          <div class="system-pills">
+            <button class="sys-pill sys-coop-shortcut" id="btnQuickBattleSheet" type="button">⚔️ Co-op</button>
           </div>
         </div>
       </section>
+    </main>
 
-      <!-- Co-op Room, ROM/Save & Battle Coordinator Drawer -->
-      <aside class="side-drawer" id="sideDrawer">
-        <!-- Card 1: ROM & Independent Save -->
+    <!-- Backdrop + Slide-Over Menu & Co-op Drawer Sheet -->
+    <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+
+    <aside class="side-drawer hidden" id="sideDrawer">
+      <div class="drawer-header">
+        <div>
+          <strong>Menu &amp; Phòng Co-op</strong>
+          <div class="tiny-muted">Chạm ra ngoài hoặc bấm Đóng để quay lại chơi</div>
+        </div>
+        <button id="btnCloseDrawer" class="btn-close-drawer" type="button">✕ Đóng</button>
+      </div>
+
+      <div class="drawer-scroll">
+        <!-- Card 1: ROM, Save & Display Settings -->
         <div class="card">
-          <h3>1. ROM & Save Độc Lập</h3>
+          <h3>1. Trò chơi, Save &amp; Hình ảnh</h3>
           <p class="muted" id="romStatusText">Chưa nạp ROM Boundless Black 2 v1.0.8.</p>
           <div class="row-gap">
-            <button id="btnAutoLoadRom" class="btn-primary">▶ Nạp ROM & Bản Co-op</button>
+            <button id="btnAutoLoadRom" class="btn-primary" type="button">▶ Nạp ROM trong App</button>
             <label class="btn-outline file-label">
               📂 Chọn file .nds
               <input type="file" id="romFileInput" accept=".nds" hidden />
             </label>
           </div>
+
           <div class="save-bar">
             <label class="btn-outline file-label">
-              📥 Nhập .dsv / .sav (Delta)
+              📥 Nhập Save (.dsv/.sav)
               <input type="file" id="saveFileInput" accept=".dsv,.sav" hidden />
             </label>
-            <button id="btnExportDsv" class="btn-outline">💾 Xuất .dsv</button>
-            <button id="btnExportSav" class="btn-outline">💾 Xuất .sav</button>
+            <button id="btnExportDsv" class="btn-outline" type="button">💾 Xuất .dsv</button>
+            <button id="btnExportSav" class="btn-outline" type="button">💾 Xuất .sav</button>
           </div>
-          <div class="tiny-status" id="saveStatusText">Save riêng từng máy — không bao giờ ghi đè save của nhau.</div>
+          <div class="tiny-status" id="saveStatusText">Save lưu riêng trên từng máy — tương thích trực tiếp với Delta.</div>
+
+          <div class="form-grid" style="margin-top:10px;">
+            <label>Bộ lọc nét 2D
+              <select id="shaderSelect">
+                <option value="crisp">Sắc nét (Crisp 2D)</option>
+                <option value="glow">Dịu mắt (Glow)</option>
+                <option value="off">Mặc định (Gốc)</option>
+              </select>
+            </label>
+            <label>Tốc độ chạy
+              <select id="speedSelect">
+                <option value="1">Chuẩn 1x (60 FPS)</option>
+                <option value="2">Tua nhanh 2x</option>
+                <option value="3">Tua nhanh 3x</option>
+              </select>
+            </label>
+          </div>
         </div>
 
-        <!-- Card 2: P2P Room (Same Wi-Fi / VPN / Port-Forward) -->
+        <!-- Card 2: P2P Room -->
         <div class="card">
           <h3>2. Phòng Co-op (Wi-Fi / VPN / Mở Port)</h3>
           <div class="form-grid">
-            <label>Tên HLV
+            <label>Tên nhân vật
               <input type="text" id="playerNameInput" maxlength="14" value="Trainer" />
             </label>
-            <label>Cổng TCP (Host / Port-Forward)
+            <label>Cổng TCP
               <input type="number" id="hostPortInput" min="1024" max="65535" value="7777" />
             </label>
           </div>
 
           <div id="notConnectedBox">
-            <div class="row-gap" style="margin-top:8px;">
-              <button id="btnHostRoom" class="btn-primary">🏠 Tạo Phòng (Làm Chủ Phòng)</button>
+            <div class="row-gap" style="margin-top:10px;">
+              <button id="btnHostRoom" class="btn-primary full-w" type="button">🏠 Tạo Phòng (Làm Chủ Phòng)</button>
             </div>
 
             <div class="join-box">
-              <input type="text" id="joinCodeInput" placeholder="Nhập Mã phòng hoặc IP:Port (vd 26.x.x.x:7777)" />
-              <button id="btnJoinRoom" class="btn-accent">Kết nối</button>
+              <input type="text" id="joinCodeInput" placeholder="Mã phòng hoặc IP:Port (vd 192.168.1.5:7777)" />
+              <button id="btnJoinRoom" class="btn-accent" type="button">Vào</button>
             </div>
 
             <div class="lan-list-wrap">
-              <div class="sub-hdr">📡 Phòng tìm thấy trên cùng Wi-Fi / LAN / Radmin / ZeroTier:</div>
-              <div id="lanRoomsList" class="lan-list muted">Đang quét UDP cổng 7778...</div>
+              <div class="sub-hdr">📡 Phòng đang mở trên cùng Wi-Fi / VPN:</div>
+              <div id="lanRoomsList" class="lan-list muted">Đang tự động dò phòng quanh bạn...</div>
             </div>
           </div>
 
           <div id="connectedRoomBox" class="hidden">
             <div class="endpoints-box" id="hostEndpointsBox"></div>
-            <div class="sub-hdr">Người chơi trong phòng (<span id="memberCount">1</span>/3):</div>
+            <div class="sub-hdr">Thành viên trong phòng (<span id="memberCount">1</span>/3):</div>
             <ul id="roomMembersList" class="member-list"></ul>
-            <div class="row-gap" style="margin-top:8px;">
-              <button id="btnTriggerCoopBattle" class="btn-accent">⚔️ Mời Đánh Co-op</button>
-              <button id="btnLeaveRoom" class="btn-danger">Rời Phòng</button>
+            <div class="row-gap" style="margin-top:10px;">
+              <button id="btnTriggerCoopBattle" class="btn-accent" type="button">⚔️ Mời Đánh Co-op</button>
+              <button id="btnLeaveRoom" class="btn-danger" type="button">Rời Phòng</button>
             </div>
           </div>
         </div>
 
-        <!-- Card 3: Co-op Invite, Team Selection & Turn Sync -->
+        <!-- Card 3: Co-op Battle Coordinator -->
         <div class="card" id="battleCard">
-          <h3>3. Trận Đấu Co-op (2P Double / 3P Triple)</h3>
+          <h3>3. Điều Phối Trận Co-op (2P Double / 3P Triple)</h3>
           <div id="battleIdleHint" class="muted">
-            Khi cùng bản đồ và sẵn sàng, bạn có thể chọn <strong>Đánh một mình</strong> hoặc <strong>Gửi lời mời Co-op</strong> (2 người đánh Double 3+3, 3 người đánh Triple 2+2+2, bắt Wild bằng bóng từ save riêng).
+            Khi đi cùng khu vực, bấm <strong>Mời Đánh Co-op</strong> để ghép đội (2 người chia <strong>3+3</strong>, 3 người chia <strong>2+2+2</strong>).
           </div>
 
-          <!-- Incoming Invite Banner -->
           <div id="incomingInviteBox" class="alert-box hidden"></div>
 
-          <!-- Pre-Battle Encounter Initiator Modal -->
           <div id="initiateBattleBox" class="sub-box hidden">
-            <div class="sub-hdr">Khởi tạo trận đấu:</div>
+            <div class="sub-hdr">Tạo lời mời chiến đấu:</div>
             <div class="form-grid">
-              <label>Loại cuộc gặp
+              <label>Đối thủ
                 <select id="encKindSelect">
-                  <option value="trainer">Đấu Trainer / Gym / E4 (NPC)</option>
-                  <option value="wild">Gặp Pokémon Hoang Dã (Wild)</option>
+                  <option value="trainer">Trainer / Gym / Boss</option>
+                  <option value="wild">Pokémon Hoang Dã</option>
                 </select>
               </label>
-              <label>Độ khó (Options)
+              <label>Độ khó trận này
                 <select id="encDiffSelect">
-                  <option value="Easy">Dễ (Easy Mode)</option>
-                  <option value="Normal" selected>Vừa (Normal Mode)</option>
-                  <option value="Challenge">Khó (Challenge Mode)</option>
+                  <option value="Easy">Easy Mode</option>
+                  <option value="Normal" selected>Normal Mode</option>
+                  <option value="Challenge">Challenge Mode</option>
                 </select>
               </label>
             </div>
-            <div class="row-gap" style="margin-top:8px;">
-              <button id="btnPlaySoloNow" class="btn-outline">Đánh một mình (Solo)</button>
-              <button id="btnSendCoopInvite" class="btn-primary">📨 Gửi yêu cầu Co-op</button>
-              <button id="btnCancelInitiate" class="btn-sm">Để sau</button>
+            <div class="row-gap" style="margin-top:10px;">
+              <button id="btnPlaySoloNow" class="btn-outline" type="button">Đánh Solo</button>
+              <button id="btnSendCoopInvite" class="btn-primary" type="button">📨 Gửi Lời Mời</button>
+              <button id="btnCancelInitiate" class="btn-outline" type="button">Hủy</button>
             </div>
           </div>
 
-          <!-- Team Picker -->
           <div id="teamSelectBox" class="sub-box hidden">
-            <div class="sub-hdr" id="teamSelectHeader">Chọn đội hình từ Party của bạn:</div>
+            <div class="sub-hdr" id="teamSelectHeader">Chọn Pokémon tham chiến từ Party:</div>
             <div id="myPartyCheckboxes" class="party-picker"></div>
             <div id="peerTeamStatus" class="tiny-status"></div>
-            <div class="row-gap" style="margin-top:8px;">
-              <button id="btnConfirmTeamReady" class="btn-primary">✅ Sẵn Sàng Vào Sân</button>
+            <div class="row-gap" style="margin-top:10px;">
+              <button id="btnConfirmTeamReady" class="btn-primary full-w" type="button">✅ Sẵn Sàng Vào Trận</button>
             </div>
           </div>
 
-          <!-- Active Authoritative Turn Controls -->
           <div id="activeTurnBox" class="sub-box hidden">
-            <div class="sub-hdr" id="turnHeaderText">Lượt 1 · Đang chờ lệnh</div>
+            <div class="sub-hdr" id="turnHeaderText">Lượt 1 · Chọn hành động</div>
             <div class="row-gap">
-              <button class="btn-outline cmd-btn" data-act="MOVE_1">Chiêu 1</button>
-              <button class="btn-outline cmd-btn" data-act="MOVE_2">Chiêu 2</button>
-              <button class="btn-outline cmd-btn" data-act="SWITCH">Đổi Pokémon</button>
-              <button class="btn-accent" id="btnThrowWildBall">🔴 Ném Poké Ball (Save riêng)</button>
-              <button class="btn-primary" id="btnFinishWin">🏆 Chốt Thắng & Lưu Save</button>
+              <button class="btn-outline cmd-btn" data-act="MOVE_1" type="button">Chiêu 1</button>
+              <button class="btn-outline cmd-btn" data-act="MOVE_2" type="button">Chiêu 2</button>
+              <button class="btn-outline cmd-btn" data-act="SWITCH" type="button">Đổi Pokémon</button>
+              <button class="btn-accent" id="btnThrowWildBall" type="button">🔴 Ném Poké Ball</button>
+              <button class="btn-primary" id="btnFinishWin" type="button">🏆 Chốt Kết Quả &amp; Lưu</button>
             </div>
             <div id="turnResolutionLog" class="turn-log"></div>
           </div>
         </div>
-      </aside>
-    </main>
+      </div>
+    </aside>
   </div>
 
   <script type="module" src="./coop-app.js"></script>

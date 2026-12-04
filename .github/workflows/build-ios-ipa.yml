@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,9 +52,9 @@ jobs:
           rm -rf Payload BoundlessCoop-iOS-AltServer.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/BoundlessCoop.app Payload/
-          # Ensure AppIcon files sit in root of .app bundle for AltServer icon parser
-          cp -f Resources/AppIcon60x60@2x.png Payload/BoundlessCoop.app/ || true
-          cp -f Resources/AppIcon60x60@3x.png Payload/BoundlessCoop.app/ || true
+          # Ensure loose AppIcon PNGs also exist alongside Assets.car for AltServer desktop parser
+          cp -n Resources/AppIcon60x60@2x.png Payload/BoundlessCoop.app/ || true
+          cp -n Resources/AppIcon60x60@3x.png Payload/BoundlessCoop.app/ || true
           ditto -c -k --sequesterRsrc --keepParent Payload BoundlessCoop-iOS-AltServer.ipa
           ls -lh BoundlessCoop-iOS-AltServer.ipa
 

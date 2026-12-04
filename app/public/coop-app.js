@@ -50,8 +50,10 @@ const state = {
   core: null,
   romLoaded: false,
   fbPtr: 0,
+  audioPtr: 0,
   mainMemPtr: 0,
-  keysMask: 0,
+  kbKeysMask: 0,
+  padKeysMask: 0,
   touchActive: false,
   touchX: 0,
   touchY: 0,
@@ -71,140 +73,282 @@ const state = {
   mySlot: null,
   myRole: null,
   roomState: null,
-  peersMap: new Map(), // playerId -> { playerId, slot, name, overworld }
-  activeBattle: null,
-  pendingInvite: null
+  peersMap: new Map(),
+  activeBattle: null
 };
 
-// --- Audio WebAudio Output ---
-let audioCtx = null;
-let audioEnabled = false;
-document.getElementById('btnAudio').addEventListener('click', () => {
-  if (!audioCtx) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+// ================= DRAWER & HUD CONTROLS =================
+const sideDrawer = document.getElementById('sideDrawer');
+const drawerBackdrop = document.getElementById('drawerBackdrop');
+
+function openDrawer(scrollToBattle = false) {
+  sideDrawer.classList.remove('hidden');
+  drawerBackdrop.classList.remove('hidden');
+  if (scrollToBattle) {
+    document.getElementById('battleCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
-  if (audioCtx.state === 'suspended') audioCtx.resume();
-  audioEnabled = !audioEnabled;
-  document.getElementById('btnAudio').textContent = audioEnabled ? '🔊 Âm thanh' : '🔇 Âm thanh';
+}
+
+function closeDrawer() {
+  sideDrawer.classList.add('hidden');
+  drawerBackdrop.classList.add('hidden');
+}
+
+document.getElementById('btnTogglePanel').addEventListener('click', () => {
+  if (sideDrawer.classList.contains('hidden')) openDrawer(false);
+  else closeDrawer();
 });
+document.getElementById('btnRoomQuick').addEventListener('click', () => openDrawer(false));
+document.getElementById('btnQuickBattleSheet').addEventListener('click', () => openDrawer(true));
+document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
+drawerBackdrop.addEventListener('click', closeDrawer);
+
+// Landscape screen focus toggle (50/50 vs Big Top Screen)
+document.getElementById('btnLayoutSwap').addEventListener('click', () => {
+  document.body.classList.toggle('landscape-focus');
+});
+
+// Fast-Forward 1-tap cycle (1x -> 2x -> 3x -> 1x) + synced select
+const speedSelect = document.getElementById('speedSelect');
+const btnFastForward = document.getElementById('btnFastForward');
+function setSpeed(mult) {
+  state.speedMultiplier = mult;
+  speedSelect.value = String(mult);
+  btnFastForward.textContent = `⏩ ${mult}x`;
+  btnFastForward.classList.toggle('active-ff', mult > 1);
+}
+btnFastForward.addEventListener('click', () => {
+  const next = state.speedMultiplier === 1 ? 2 : (state.speedMultiplier === 2 ? 3 : 1);
+  setSpeed(next);
+});
+speedSelect.addEventListener('change', (e) => setSpeed(Number(e.target.value) || 1));
 
 document.getElementById('shaderSelect').addEventListener('change', (e) => {
   display.setMode(e.target.value);
 });
 
-document.getElementById('speedSelect').addEventListener('change', (e) => {
-  state.speedMultiplier = Number(e.target.value) || 1;
+// ================= STEREO AUDIO ENGINE =================
+let audioCtx = null;
+let audioNode = null;
+let audioEnabled = false;
+
+function initOrToggleAudio() {
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return;
+  if (!audioCtx) {
+    audioCtx = new AudioCtor({ sampleRate: 44100 });
+    if (state.core?._setSampleRate) {
+      state.core._setSampleRate(audioCtx.sampleRate);
+    }
+    audioNode = audioCtx.createScriptProcessor(2048, 0, 2);
+    audioNode.onaudioprocess = (ev) => {
+      const outL = ev.outputBuffer.getChannelData(0);
+      const outR = ev.outputBuffer.getChannelData(1);
+      if (!audioEnabled || !state.romLoaded || !state.core || !state.audioPtr) {
+        outL.fill(0);
+        outR.fill(0);
+        return;
+      }
+      const frames = outL.length;
+      const got = state.core._fillAudioBuffer(frames);
+      const i16 = state.core.HEAP16;
+      const base = state.audioPtr >> 1;
+      for (let i = 0; i < frames; i++) {
+        if (i < got) {
+          outL[i] = i16[base + i * 2] / 32768.0;
+          outR[i] = i16[base + i * 2 + 1] / 32768.0;
+        } else {
+          outL[i] = 0;
+          outR[i] = 0;
+        }
+      }
+    };
+    audioNode.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  audioEnabled = !audioEnabled;
+  document.getElementById('btnAudio').textContent = audioEnabled ? '🔊' : '🔇';
+}
+document.getElementById('btnAudio').addEventListener('click', initOrToggleAudio);
+
+// ================= MULTI-TOUCH 8-WAY D-PAD + DIAMOND ABXY + TRIGGERS =================
+const dpadZone = document.getElementById('dpadZone');
+const abxyZone = document.getElementById('abxyZone');
+const visUp = document.getElementById('visUp');
+const visDown = document.getElementById('visDown');
+const visLeft = document.getElementById('visLeft');
+const visRight = document.getElementById('visRight');
+const visA = document.getElementById('visA');
+const visB = document.getElementById('visB');
+const visX = document.getElementById('visX');
+const visY = document.getElementById('visY');
+const directPadBtns = [...document.querySelectorAll('[data-pad-btn]')];
+
+function evalDpadPoint(clientX, clientY, rect) {
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const dx = clientX - cx;
+  const dy = clientY - cy;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 10 || dist > rect.width * 0.85) return 0;
+  // 8-way angle sectors (45 deg each; diagonals overlap 2 cardinal bits!)
+  const angle = Math.atan2(dy, dx) * (180 / Math.PI); // -180..180 (0=Right, 90=Down, -90=Up)
+  let bits = 0;
+  if (angle >= -67.5 && angle <= 67.5) bits |= KEY_BITS.RIGHT;
+  if (angle >= 22.5 && angle <= 157.5) bits |= KEY_BITS.DOWN;
+  if (angle >= 112.5 || angle <= -112.5) bits |= KEY_BITS.LEFT;
+  if (angle >= -157.5 && angle <= -22.5) bits |= KEY_BITS.UP;
+  return bits;
+}
+
+function evalAbxyPoint(clientX, clientY, rect) {
+  const relX = (clientX - rect.left) / rect.width;   // 0..1
+  const relY = (clientY - rect.top) / rect.height;   // 0..1
+  if (relX < -0.18 || relX > 1.18 || relY < -0.18 || relY > 1.18) return 0;
+
+  // Normalized button centers in abxyZone (138x134):
+  // X=(0.50, 0.18), Y=(0.17, 0.50), A=(0.83, 0.50), B=(0.50, 0.82)
+  //Generous radius (0.31) allows rocking right thumb across B+A (Run + Talk) simultaneously!
+  const centers = [
+    [0.50, 0.18, KEY_BITS.X],
+    [0.17, 0.50, KEY_BITS.Y],
+    [0.83, 0.50, KEY_BITS.A],
+    [0.50, 0.82, KEY_BITS.B]
+  ];
+  let bits = 0;
+  for (const [bx, by, bit] of centers) {
+    if (Math.hypot(relX - bx, relY - by) <= 0.30) {
+      bits |= bit;
+    }
+  }
+  return bits;
+}
+
+function syncPadVisuals(mask) {
+  visUp.classList.toggle('pressed', (mask & KEY_BITS.UP) !== 0);
+  visDown.classList.toggle('pressed', (mask & KEY_BITS.DOWN) !== 0);
+  visLeft.classList.toggle('pressed', (mask & KEY_BITS.LEFT) !== 0);
+  visRight.classList.toggle('pressed', (mask & KEY_BITS.RIGHT) !== 0);
+  visA.classList.toggle('pressed', (mask & KEY_BITS.A) !== 0);
+  visB.classList.toggle('pressed', (mask & KEY_BITS.B) !== 0);
+  visX.classList.toggle('pressed', (mask & KEY_BITS.X) !== 0);
+  visY.classList.toggle('pressed', (mask & KEY_BITS.Y) !== 0);
+  for (const btn of directPadBtns) {
+    const bit = KEY_BITS[btn.dataset.padBtn];
+    btn.classList.toggle('pressed', (mask & bit) !== 0);
+  }
+}
+
+const activeTouches = new Map(); // identifier -> { x, y }
+let mouseDownPoint = null;
+
+function recomputeGamepadMask() {
+  let mask = 0;
+  const dRect = dpadZone.getBoundingClientRect();
+  const aRect = abxyZone.getBoundingClientRect();
+  const btnRects = directPadBtns.map(b => ({ bit: KEY_BITS[b.dataset.padBtn], r: b.getBoundingClientRect() }));
+
+  const points = [...activeTouches.values()];
+  if (mouseDownPoint) points.push(mouseDownPoint);
+
+  for (const pt of points) {
+    mask |= evalDpadPoint(pt.x, pt.y, dRect);
+    mask |= evalAbxyPoint(pt.x, pt.y, aRect);
+    for (const { bit, r } of btnRects) {
+      if (pt.x >= r.left - 8 && pt.x <= r.right + 8 && pt.y >= r.top - 8 && pt.y <= r.bottom + 8) {
+        mask |= bit;
+      }
+    }
+  }
+  state.padKeysMask = mask;
+  syncPadVisuals(mask);
+}
+
+const controllerDeck = document.getElementById('controllerDeck');
+controllerDeck.addEventListener('touchstart', (e) => {
+  if (e.target.id === 'btnQuickBattleSheet') return;
+  e.preventDefault();
+  for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+  recomputeGamepadMask();
+}, { passive: false });
+
+controllerDeck.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (activeTouches.has(t.identifier)) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+  }
+  recomputeGamepadMask();
+}, { passive: false });
+
+function handleTouchRelease(e) {
+  for (const t of e.changedTouches) activeTouches.delete(t.identifier);
+  if (e.touches.length === 0) activeTouches.clear();
+  recomputeGamepadMask();
+}
+controllerDeck.addEventListener('touchend', handleTouchRelease, { passive: false });
+controllerDeck.addEventListener('touchcancel', handleTouchRelease, { passive: false });
+
+// Desktop mouse support on onscreen controller
+controllerDeck.addEventListener('mousedown', (e) => {
+  if (e.target.id === 'btnQuickBattleSheet') return;
+  mouseDownPoint = { x: e.clientX, y: e.clientY };
+  recomputeGamepadMask();
+});
+window.addEventListener('mousemove', (e) => {
+  if (!mouseDownPoint) return;
+  mouseDownPoint = { x: e.clientX, y: e.clientY };
+  recomputeGamepadMask();
+});
+window.addEventListener('mouseup', () => {
+  if (!mouseDownPoint) return;
+  mouseDownPoint = null;
+  recomputeGamepadMask();
 });
 
-document.getElementById('btnTogglePanel').addEventListener('click', () => {
-  document.getElementById('sideDrawer').classList.toggle('hidden');
-});
-
-// --- Input: Keyboard + On-Screen Touch Buttons + Bottom DS Touchscreen ---
+// Keyboard support (PC / iPad Magic Keyboard)
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   const bit = KEYBOARD_MAP[e.code];
   if (bit) {
-    state.keysMask |= bit;
+    state.kbKeysMask |= bit;
     e.preventDefault();
   }
 });
 window.addEventListener('keyup', (e) => {
   const bit = KEYBOARD_MAP[e.code];
   if (bit) {
-    state.keysMask &= ~bit;
+    state.kbKeysMask &= ~bit;
     e.preventDefault();
   }
 });
 
-for (const btn of document.querySelectorAll('[data-key]')) {
-  const bit = KEY_BITS[btn.dataset.key];
-  const press = (e) => { e.preventDefault(); state.keysMask |= bit; };
-  const release = (e) => { e.preventDefault(); state.keysMask &= ~bit; };
-  btn.addEventListener('pointerdown', press);
-  btn.addEventListener('pointerup', release);
-  btn.addEventListener('pointercancel', release);
-  btn.addEventListener('pointerleave', release);
-}
-
-function updateTouchCoords(e) {
+// ================= BOTTOM DS TOUCHSCREEN STYLUS =================
+function updateStylusCoords(clientX, clientY) {
   const rect = bottomCanvas.getBoundingClientRect();
-  const x = Math.max(0, Math.min(255, Math.floor(((e.clientX - rect.left) / rect.width) * 256)));
-  const y = Math.max(0, Math.min(191, Math.floor(((e.clientY - rect.top) / rect.height) * 192)));
-  state.touchX = x;
-  state.touchY = y;
+  state.touchX = Math.max(0, Math.min(255, Math.floor(((clientX - rect.left) / rect.width) * 256)));
+  state.touchY = Math.max(0, Math.min(191, Math.floor(((clientY - rect.top) / rect.height) * 192)));
 }
 bottomCanvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
   state.touchActive = true;
-  updateTouchCoords(e);
-  bottomCanvas.setPointerCapture(e.pointerId);
+  updateStylusCoords(e.clientX, e.clientY);
+  bottomCanvas.setPointerCapture?.(e.pointerId);
 });
 bottomCanvas.addEventListener('pointermove', (e) => {
-  if (state.touchActive) updateTouchCoords(e);
+  if (state.touchActive) updateStylusCoords(e.clientX, e.clientY);
 });
 bottomCanvas.addEventListener('pointerup', () => { state.touchActive = false; });
 bottomCanvas.addEventListener('pointercancel', () => { state.touchActive = false; });
 
-// --- WASM DeSmuME Core Initialization & Memory-Safe Streaming ROM Load ---
+// ================= ROM STREAMING + ZERO-RAM BPS AUTO-PATCHER =================
 async function ensureCore() {
   if (state.core) return state.core;
   globalThis.wasmReady = () => {};
-  const core = await createDesmume({
-    locateFile: (p) => `/core/${p}`
-  });
+  const core = await createDesmume({ locateFile: (p) => `/core/${p}` });
+  if (audioCtx && core._setSampleRate) core._setSampleRate(audioCtx.sampleRate);
   state.core = core;
   return core;
 }
-
-async function loadRomFromStreamOrFile(sourceDesc, totalSize, writeChunksFn) {
-  const statusEl = document.getElementById('romStatusText');
-  statusEl.textContent = `Đang khởi tạo core & nạp ${sourceDesc} (${(totalSize / 1048576).toFixed(0)} MB)...`;
-  const core = await ensureCore();
-
-  // Preload profile's independent save BEFORE _loadROM so CONTINUE appears immediately!
-  try {
-    const savRes = await fetch('/api/save?format=sav');
-    if (savRes.status === 200) {
-      const savBytes = new Uint8Array(await savRes.arrayBuffer());
-      try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
-      document.getElementById('saveStatusText').textContent = `Đã nạp save độc lập (${(savBytes.byteLength / 1024).toFixed(0)} KB).`;
-    }
-  } catch {}
-
-  const romPtr = core._prepareRomBuffer(totalSize) >>> 0;
-  await writeChunksFn(core, romPtr);
-
-  const rc = core._loadROM(totalSize);
-  if (rc !== 0) {
-    statusEl.textContent = `Lỗi nạp ROM (_loadROM=${rc}). Hãy kiểm tra đúng bản Boundless Black 2 v1.0.8.nds.`;
-    return;
-  }
-
-  state.fbPtr = core._getSymbol(4) >>> 0;
-  state.mainMemPtr = core._getSymbol(7) >>> 0;
-  state.romLoaded = true;
-  statusEl.textContent = `Đang chạy: ${sourceDesc} · Engine gốc Unova + Johto sẵn sàng.`;
-}
-
-document.getElementById('btnAutoLoadRom').addEventListener('click', async () => {
-  const res = await fetch('/api/local-rom?patched=1');
-  if (!res.ok) {
-    document.getElementById('romStatusText').textContent = 'Không tìm thấy ROM cục bộ; hãy bấm "Chọn file .nds".';
-    return;
-  }
-  const len = Number(res.headers.get('Content-Length'));
-  const mode = res.headers.get('X-Rom-Mode') === 'coop-patched-copy' ? 'Boundless Black 2 v1.0.8 (Bản sao Co-op BPS)' : 'Boundless Black 2 v1.0.8';
-  const reader = res.body.getReader();
-  await loadRomFromStreamOrFile(mode, len, async (core, romPtr) => {
-    let offset = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      core.HEAPU8.set(value, romPtr + offset);
-      offset += value.byteLength;
-    }
-  });
-});
 
 const CRC32_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -254,7 +398,7 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
     pos += metaLen;
 
     const actualCrc = crc32Subarray(core.HEAPU8, romPtr, totalSize);
-    if (actualCrc !== expectedSrcCrc) return false; // Already patched or custom ROM
+    if (actualCrc !== expectedSrcCrc) return false;
 
     let outOff = 0;
     const endActions = patch.byteLength - 12;
@@ -278,8 +422,67 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
   }
 }
 
-document.getElementById('romFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
+async function loadRomFromStreamOrFile(sourceDesc, totalSize, writeChunksFn) {
+  const statusEl = document.getElementById('romStatusText');
+  const quickBtn = document.getElementById('btnQuickStartRom');
+  statusEl.textContent = `Đang nạp ${sourceDesc} (${(totalSize / 1048576).toFixed(0)} MB)...`;
+  if (quickBtn) quickBtn.textContent = '⏳ Đang khởi động máy DS...';
+
+  const core = await ensureCore();
+
+  try {
+    const savRes = await fetch('/api/save?format=sav');
+    if (savRes.status === 200) {
+      const savBytes = new Uint8Array(await savRes.arrayBuffer());
+      try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
+      document.getElementById('saveStatusText').textContent = `Đã nạp Save riêng (${(savBytes.byteLength / 1024).toFixed(0)} KB).`;
+    }
+  } catch {}
+
+  const romPtr = core._prepareRomBuffer(totalSize) >>> 0;
+  await writeChunksFn(core, romPtr);
+
+  const rc = core._loadROM(totalSize);
+  if (rc !== 0) {
+    statusEl.textContent = `Lỗi nạp ROM (_loadROM=${rc}). Hãy chọn đúng file Boundless Black 2 v1.0.8.nds.`;
+    if (quickBtn) quickBtn.textContent = '▶ Chơi Ngay (Nạp từ thư mục App)';
+    return;
+  }
+
+  state.fbPtr = core._getSymbol(4) >>> 0;
+  state.audioPtr = core._getSymbol(6) >>> 0;
+  state.mainMemPtr = core._getSymbol(7) >>> 0;
+  state.romLoaded = true;
+
+  document.getElementById('bootWelcomeOverlay')?.classList.add('hidden');
+  closeDrawer();
+  statusEl.textContent = `Đang chạy: ${sourceDesc}`;
+}
+
+async function triggerAutoLoadLocalRom() {
+  const res = await fetch('/api/local-rom?patched=1');
+  if (!res.ok) {
+    document.getElementById('romStatusText').textContent = 'Chưa thấy file .nds trong thư mục App; hãy bấm "Chọn file .nds".';
+    openDrawer(false);
+    return;
+  }
+  const len = Number(res.headers.get('Content-Length'));
+  const mode = res.headers.get('X-Rom-Mode') === 'coop-patched-copy'
+    ? 'Boundless Black 2 v1.0.8 (Co-op)'
+    : 'Boundless Black 2 v1.0.8';
+  const reader = res.body.getReader();
+  await loadRomFromStreamOrFile(mode, len, async (core, romPtr) => {
+    let offset = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      core.HEAPU8.set(value, romPtr + offset);
+      offset += value.byteLength;
+    }
+  });
+}
+
+async function handlePickedRomFile(file) {
   if (!file) return;
   let patchedInPlace = false;
   await loadRomFromStreamOrFile(file.name, file.size, async (core, romPtr) => {
@@ -291,11 +494,16 @@ document.getElementById('romFileInput').addEventListener('change', async (e) => 
     patchedInPlace = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
   });
   if (patchedInPlace) {
-    document.getElementById('romStatusText').textContent = `Đang chạy: ${file.name} (Đã tự vá bản Co-op BPS · 0 MB RAM phụ).`;
+    document.getElementById('romStatusText').textContent = `Đang chạy: ${file.name} (Đã tự ghép bản Co-op BPS)`;
   }
-});
+}
 
-// --- Independent .sav / .dsv Import & Export (Delta iPhone Compatible) ---
+document.getElementById('btnAutoLoadRom').addEventListener('click', triggerAutoLoadLocalRom);
+document.getElementById('btnQuickStartRom').addEventListener('click', triggerAutoLoadLocalRom);
+document.getElementById('romFileInput').addEventListener('change', (e) => handlePickedRomFile(e.target.files?.[0]));
+document.getElementById('romFileInputQuick').addEventListener('change', (e) => handlePickedRomFile(e.target.files?.[0]));
+
+// ================= SAVE IMPORT / EXPORT =================
 document.getElementById('saveFileInput').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
@@ -303,18 +511,13 @@ document.getElementById('saveFileInput').addEventListener('change', async (e) =>
   const res = await fetch('/api/save', { method: 'POST', body: ab });
   const data = await res.json();
   if (data.ok) {
-    document.getElementById('saveStatusText').textContent = `Đã nhập save ${file.name} (SHA-256: ${data.sha256.slice(0, 12)}...). Hãy nạp lại ROM để vào CONTINUE.`;
+    document.getElementById('saveStatusText').textContent = `Đã nhập Save ${file.name}. Hãy nạp lại ROM để vào CONTINUE.`;
   }
 });
+document.getElementById('btnExportDsv').addEventListener('click', () => { window.location.href = '/api/save?format=dsv'; });
+document.getElementById('btnExportSav').addEventListener('click', () => { window.location.href = '/api/save?format=sav'; });
 
-document.getElementById('btnExportDsv').addEventListener('click', () => {
-  window.location.href = '/api/save?format=dsv';
-});
-document.getElementById('btnExportSav').addEventListener('click', () => {
-  window.location.href = '/api/save?format=sav';
-});
-
-// --- Live RAM Reader (Overworld Coordinates + Live Party Decryption) ---
+// ================= LIVE RAM BRIDGE (COORDINATES + PARTY) =================
 const ORDER_STRINGS = [
   'ABCD', 'ABDC', 'ACBD', 'ACDB', 'ADBC', 'ADCB',
   'BACD', 'BADC', 'BCAD', 'BCDA', 'BDAC', 'BDCA',
@@ -357,10 +560,15 @@ function decodeLiveMon(dv, baseOff) {
     pSeed = lcrng(pSeed);
     st[i] = (dv.getUint16(baseOff + 136 + i * 2, true) ^ (pSeed >>> 16)) & 0xFFFF;
   }
-  const level = st[2] & 0xFF;
-  const hp = st[3];
-  const maxHp = st[4];
-  return { pid, species, speciesName: `Pokémon #${species}`, level, hp, maxHp, isEgg };
+  return {
+    pid,
+    species,
+    speciesName: `Pokémon #${species}`,
+    level: st[2] & 0xFF,
+    hp: st[3],
+    maxHp: st[4],
+    isEgg
+  };
 }
 
 let cachedPartyRamOff = null;
@@ -427,14 +635,12 @@ function pollBw2Ram() {
     inBattle: inBattle || !!state.activeBattle
   };
 
-  // Update location HUD tag
   const hudTag = document.getElementById('hudLocationTag');
   if (valid) {
     hudTag.classList.remove('hidden');
     hudTag.textContent = `${placeName} (${tileX}, ${tileZ})`;
   }
 
-  // Locate & decode live party periodically
   if (cachedPartyRamOff === null) {
     for (let off = 0x20C000; off < 0x228000; off += 4) {
       if (dv.getUint32(off, true) === 6) {
@@ -459,18 +665,18 @@ function pollBw2Ram() {
   }
 }
 
-// --- Main 60Hz Emulation + Save Auto-Persist + 20Hz Overworld Sync Loop ---
+// ================= MAIN 60HZ LOOP =================
 let frameCounter = 0;
 function tickFrame() {
   requestAnimationFrame(tickFrame);
   if (!state.romLoaded || !state.core) return;
 
+  const combinedKeys = state.kbKeysMask | state.padKeysMask;
   const steps = state.inCoopLockstep ? 1 : state.speedMultiplier;
   for (let s = 0; s < steps; s++) {
-    const isLast = s === steps - 1;
     state.core._runFrame(
-      isLast ? 1 : 0,
-      state.keysMask,
+      s === steps - 1 ? 1 : 0,
+      combinedKeys,
       state.touchActive ? 1 : 0,
       state.touchX,
       state.touchY
@@ -486,7 +692,6 @@ function tickFrame() {
   renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
 
   frameCounter++;
-  // Stream Overworld coordinates at ~20Hz when in a room
   if (frameCounter % 3 === 0 && state.myPlayerId && state.localOverworld?.valid) {
     fetch('/api/room/send', {
       method: 'POST',
@@ -500,21 +705,20 @@ function tickFrame() {
     }).catch(() => {});
   }
 
-  // Persist SRAM automatically whenever the in-game SAVE writes to flash!
   if (frameCounter % 60 === 0 && state.core._savUpdateChangeFlag() === 1) {
     const sz = state.core._savGetSize();
     const ptr = state.core._savGetPointer(0) >>> 0;
     const copy = heap.slice(ptr, ptr + sz);
     fetch('/api/save', { method: 'POST', body: copy }).then(r => r.json()).then(d => {
       if (d.ok) {
-        document.getElementById('saveStatusText').textContent = `Đã tự động lưu Save riêng lúc ${new Date().toLocaleTimeString()} (SHA: ${d.sha256.slice(0, 10)}).`;
+        document.getElementById('saveStatusText').textContent = `Đã lưu Save lúc ${new Date().toLocaleTimeString()} (SHA: ${d.sha256.slice(0, 8)}).`;
       }
     }).catch(() => {});
   }
 }
 requestAnimationFrame(tickFrame);
 
-// --- P2P Room & Battle Coordinator Events ---
+// ================= P2P ROOM & FLOATING INVITE TOAST =================
 async function initNetworkFeed() {
   try {
     const infoRes = await fetch('/api/network-info');
@@ -539,13 +743,13 @@ initNetworkFeed();
 function renderLanRooms(rooms) {
   const el = document.getElementById('lanRoomsList');
   if (!rooms.length) {
-    el.textContent = 'Chưa thấy phòng nào đang mở trên LAN / VPN. Bạn có thể bấm Tạo Phòng hoặc nhập trực tiếp IP:Port.';
+    el.textContent = 'Chưa thấy phòng nào đang mở trên Wi-Fi / VPN. Hãy bấm Tạo Phòng hoặc nhập IP:Port.';
     return;
   }
   el.innerHTML = rooms.map(r => `
     <div class="ep-row">
-      <span><strong>${r.roomName}</strong> (${r.activePlayers}/${r.maxPlayers}) · ${r.kind} · <code>${r.connectEndpoint}</code></span>
-      <button class="btn-sm btn-accent" data-join="${r.connectEndpoint}">Vào ngay</button>
+      <span><strong>${r.roomName}</strong> (${r.activePlayers}/${r.maxPlayers}) · <code>${r.connectEndpoint}</code></span>
+      <button class="btn-accent" data-join="${r.connectEndpoint}" type="button">Vào</button>
     </div>
   `).join('');
   for (const b of el.querySelectorAll('[data-join]')) {
@@ -582,13 +786,13 @@ async function joinRoomByTarget(codeOrEndpoint) {
     alert(`Không thể vào phòng (${data.code}): ${data.error}`);
     return;
   }
-  document.getElementById('hostEndpointsBox').innerHTML = `<div>Đã kết nối tới Host: <code>${data.target}</code></div>`;
+  document.getElementById('hostEndpointsBox').innerHTML = `<div>Đã nối tới Host: <code>${data.target}</code></div>`;
   applyWelcome(data.welcome);
 }
 
 document.getElementById('btnJoinRoom').addEventListener('click', () => {
   const val = document.getElementById('joinCodeInput').value.trim();
-  if (!val) return alert('Hãy nhập Mã phòng (vd XXXXXX-XXXXXX) hoặc IP:Port (vd 192.168.1.10:7777)!');
+  if (!val) return alert('Hãy nhập Mã phòng hoặc IP:Port (vd 192.168.1.10:7777)!');
   joinRoomByTarget(val);
 });
 
@@ -600,14 +804,14 @@ document.getElementById('btnLeaveRoom').addEventListener('click', async () => {
 function renderHostEndpoints(endpoints, port) {
   const box = document.getElementById('hostEndpointsBox');
   if (!endpoints.length) {
-    box.innerHTML = `<div>Đang mở cổng TCP <code>0.0.0.0:${port}</code> (Localhost <code>127.0.0.1:${port}</code>)</div>`;
+    box.innerHTML = `<div>Đang mở cổng TCP <code>0.0.0.0:${port}</code></div>`;
     return;
   }
-  box.innerHTML = `<div class="sub-hdr" style="margin-top:0;">Chia sẻ cho bạn bè (Cùng Wi-Fi / VPN / Port-Forward):</div>` +
+  box.innerHTML = `<div class="sub-hdr" style="margin-top:0;">Gửi Mã hoặc IP này cho bạn bè:</div>` +
     endpoints.map(ep => `
       <div class="ep-row">
-        <span><strong>${ep.kind}</strong>: <code>${ep.endpoint}</code> · Mã: <code>${ep.roomCode}</code></span>
-        <button class="btn-sm" onclick="navigator.clipboard?.writeText('${ep.endpoint}')">Copy IP</button>
+        <span><strong>${ep.kind}</strong>: <code>${ep.endpoint}</code><br/><small>Mã: <code>${ep.roomCode}</code></small></span>
+        <button class="btn-outline" onclick="navigator.clipboard?.writeText('${ep.endpoint}')" type="button">Copy</button>
       </div>
     `).join('');
 }
@@ -638,21 +842,20 @@ function updateRoomRoster(room) {
   if (!room) return;
   state.roomState = room;
   document.getElementById('memberCount').textContent = String(room.members.length);
-  document.getElementById('roomPill').textContent = `${room.roomName} · ${room.members.length}/3 Online`;
+  document.getElementById('roomPill').textContent = `${room.roomName} (${room.members.length}/3)`;
 
   const ul = document.getElementById('roomMembersList');
   ul.innerHTML = room.members.map(m => {
     const isMe = m.playerId === state.myPlayerId;
-    const roleTag = m.role === 'host' ? '👑 Chủ phòng' : (m.role === 'waiting' ? '⏳ Nhóm chờ (giữa trận)' : '🎮 Khách');
+    const roleTag = m.role === 'host' ? '👑 Chủ phòng' : (m.role === 'waiting' ? '⏳ Đang chờ' : '🎮 Khách');
     const loc = m.overworld?.placeName || 'Chưa vào map';
-    const conn = !m.connected ? '⚠️ Mất mạng' : (m.inBackground ? '🌙 Ở nền' : '🟢 Sẵn sàng');
+    const conn = !m.connected ? '⚠️ Mất mạng' : (m.inBackground ? '🌙 Ở nền' : '🟢 Online');
     return `<li class="member-item">
       <span><strong>${m.name}</strong> ${isMe ? '(Bạn)' : ''} · ${roleTag}<br/><small style="color:#94a3b8">${loc} (${m.overworld?.x ?? 0}, ${m.overworld?.z ?? 0})</small></span>
       <span>${conn}</span>
     </li>`;
   }).join('');
 
-  // Sync peers map
   const activeIds = new Set();
   for (const m of room.members) {
     if (m.playerId === state.myPlayerId || m.role === 'waiting' || !m.connected) continue;
@@ -662,6 +865,31 @@ function updateRoomRoster(room) {
   for (const id of [...state.peersMap.keys()]) {
     if (!activeIds.has(id)) state.peersMap.delete(id);
   }
+}
+
+function showInviteBannerEverywhere(msg) {
+  const html = `
+    <div style="margin-bottom:8px;">⚔️ <strong>${msg.fromName}</strong> mời đánh Co-op (${msg.encounter?.kind === 'wild' ? 'Wild Pokémon' : 'Trainer'} · <strong>${msg.difficulty}</strong>)!</div>
+    <div class="row-gap">
+      <button class="btn-primary js-acc-inv" type="button" style="padding:6px 12px;border-radius:7px;border:none;color:#fff;font-weight:700;">Đồng ý</button>
+      <button class="btn-danger js-dec-inv" type="button" style="padding:6px 12px;border-radius:7px;border:none;color:#fff;font-weight:700;">Từ chối</button>
+    </div>
+  `;
+  const box = document.getElementById('incomingInviteBox');
+  const toast = document.getElementById('floatingInviteToast');
+  box.innerHTML = html;
+  toast.innerHTML = html;
+  box.classList.remove('hidden');
+  toast.classList.remove('hidden');
+
+  const respond = (decision) => {
+    box.classList.add('hidden');
+    toast.classList.add('hidden');
+    sendP2p({ type: 'BATTLE_INVITE_RESPONSE', inviteId: msg.inviteId, decision });
+    if (decision === 'accept') openDrawer(true);
+  };
+  for (const b of document.querySelectorAll('.js-acc-inv')) b.onclick = () => respond('accept');
+  for (const b of document.querySelectorAll('.js-dec-inv')) b.onclick = () => respond('decline');
 }
 
 function handleP2pMessage(type, msg) {
@@ -675,49 +903,35 @@ function handleP2pMessage(type, msg) {
       overworld: msg.overworld
     });
   } else if (type === 'BATTLE_INVITE_INCOMING') {
-    const box = document.getElementById('incomingInviteBox');
-    box.classList.remove('hidden');
-    box.innerHTML = `
-      <div><strong>${msg.fromName}</strong> mời đánh Co-op (${msg.encounter?.kind === 'wild' ? 'Wild Pokémon' : 'Trainer NPC'} · Độ khó: <strong>${msg.difficulty}</strong>)!</div>
-      <div class="row-gap" style="margin-top:6px;">
-        <button class="btn-primary btn-sm" id="btnAcceptInv">Đồng ý</button>
-        <button class="btn-danger btn-sm" id="btnDeclineInv">Từ chối</button>
-      </div>
-    `;
-    document.getElementById('btnAcceptInv').onclick = () => {
-      box.classList.add('hidden');
-      sendP2p({ type: 'BATTLE_INVITE_RESPONSE', inviteId: msg.inviteId, decision: 'accept' });
-    };
-    document.getElementById('btnDeclineInv').onclick = () => {
-      box.classList.add('hidden');
-      sendP2p({ type: 'BATTLE_INVITE_RESPONSE', inviteId: msg.inviteId, decision: 'decline' });
-    };
+    showInviteBannerEverywhere(msg);
   } else if (type === 'BATTLE_PREPARE_TEAM') {
     state.activeBattle = msg;
     state.inCoopLockstep = true;
+    document.getElementById('floatingInviteToast').classList.add('hidden');
     document.getElementById('initiateBattleBox').classList.add('hidden');
     document.getElementById('teamSelectBox').classList.remove('hidden');
     document.getElementById('teamSelectHeader').textContent =
-      `Chế độ ${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (tối đa 2 Pokémon/người)' : 'Double 2 Người (tối đa 3 Pokémon/người)'} · Độ khó: ${msg.difficulty}`;
+      `${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (tối đa 2 con/người)' : 'Double 2 Người (tối đa 3 con/người)'} · ${msg.difficulty}`;
     renderPartyCheckboxes(msg.maxSlotsPerPlayer);
+    openDrawer(true);
   } else if (type === 'BATTLE_TEAM_STATUS') {
     document.getElementById('peerTeamStatus').textContent =
-      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✅ Sẵn sàng (${s.count} con, mở sân ${s.leadSpecies})` : '⏳ Đang chọn...'}`).join(' | ');
+      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✅ Sẵn sàng (${s.count} con)` : '⏳ Đang chọn...'}`).join(' | ');
   } else if (type === 'BATTLE_LOAD_STAGE') {
     document.getElementById('teamSelectBox').classList.add('hidden');
     sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false });
   } else if (type === 'BATTLE_START_TURN') {
     document.getElementById('activeTurnBox').classList.remove('hidden');
-    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.turn} — Hãy chọn hành động`;
+    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.turn} — Chọn hành động`;
     document.getElementById('turnResolutionLog').innerHTML = '';
   } else if (type === 'BATTLE_TURN_RESOLVED') {
     state.activeBattle.turn = msg.nextTurn;
     document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.nextTurn}`;
     const log = document.getElementById('turnResolutionLog');
     const capText = msg.captureOutcome
-      ? (msg.captureOutcome.caught ? `🎉 ${msg.captureOutcome.catcherPlayerId} đã bắt thành công!` : `${msg.captureOutcome.catcherPlayerId} ném bóng trượt!`)
+      ? (msg.captureOutcome.caught ? `🎉 ${msg.captureOutcome.catcherPlayerId} bắt trúng!` : `${msg.captureOutcome.catcherPlayerId} ném trượt!`)
       : '';
-    log.innerHTML += `<div>[Lượt ${msg.turn}] Seed=${msg.turnSeed.toString(16)} · ${msg.actions.map(a => `${a.playerId}:${a.command.action}${a.cancelledReason ? '(hủy không trừ bóng)' : ''}`).join(', ')} ${capText}</div>`;
+    log.innerHTML += `<div>[L${msg.turn}] ${msg.actions.map(a => `${a.playerId}:${a.command.action}${a.cancelledReason ? '(hoàn bóng)' : ''}`).join(', ')} ${capText}</div>`;
   } else if (type === 'BATTLE_FINAL_RESULT') {
     state.inCoopLockstep = false;
     document.getElementById('activeTurnBox').classList.add('hidden');
@@ -740,7 +954,7 @@ function sendP2p(payload) {
   });
 }
 
-// --- Battle Initiation, Team Picker & Atomic Save Commit ---
+// ================= BATTLE COORDINATOR CONTROLS =================
 document.getElementById('btnTriggerCoopBattle').addEventListener('click', () => {
   document.getElementById('initiateBattleBox').classList.toggle('hidden');
 });
@@ -749,6 +963,7 @@ document.getElementById('btnCancelInitiate').addEventListener('click', () => {
 });
 document.getElementById('btnPlaySoloNow').addEventListener('click', () => {
   document.getElementById('initiateBattleBox').classList.add('hidden');
+  closeDrawer();
 });
 document.getElementById('btnSendCoopInvite').addEventListener('click', () => {
   const kind = document.getElementById('encKindSelect').value;
@@ -765,13 +980,12 @@ function renderPartyCheckboxes(maxSlots) {
     : [{ slot: 0, species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }];
   const wrap = document.getElementById('myPartyCheckboxes');
   wrap.innerHTML = party.map((m, idx) => `
-    <label style="display:flex;align-items:center;gap:6px;">
+    <label style="display:flex;align-items:center;gap:8px;">
       <input type="checkbox" class="mon-chk" data-idx="${idx}" ${idx < maxSlots && m.hp > 0 && !m.isEgg ? 'checked' : ''} ${m.hp <= 0 || m.isEgg ? 'disabled' : ''} />
       <span>#${idx + 1} <strong>${m.speciesName}</strong> Lv.${m.level} (HP ${m.hp}/${m.maxHp})</span>
     </label>
   `).join('');
   wrap.onchange = () => {
-    // Re-send unready if modified!
     const chosen = collectChosenParty(party, maxSlots);
     if (chosen.length >= 1) {
       sendP2p({ type: 'BATTLE_TEAM_SELECT', battleId: state.activeBattle.battleId, selectedParty: chosen, ready: false, modifiedAfterReady: true });
@@ -817,7 +1031,7 @@ document.getElementById('btnThrowWildBall').addEventListener('click', () => {
     turn: state.activeBattle.turn || 1,
     command: {
       action: 'BALL',
-      ballItemId: 4, // Poké Ball
+      ballItemId: 4,
       ballCountAvailable: 5,
       targetWildSlot: 0,
       catchThreshold: 0xFFFF,
@@ -844,7 +1058,6 @@ async function commitBattleResultToIndependentSave(battleId, receipt) {
   const sz = state.core._savGetSize();
   const ptr = state.core._savGetPointer(0) >>> 0;
   const slice = state.core.HEAPU8.subarray(ptr, ptr + sz);
-  // Encode base64 in chunks
   let binary = '';
   const STEP = 32768;
   for (let i = 0; i < slice.length; i += STEP) {
@@ -859,11 +1072,10 @@ async function commitBattleResultToIndependentSave(battleId, receipt) {
   const data = await res.json();
   if (data.ok) {
     document.getElementById('saveStatusText').textContent =
-      `Đã chốt & xác minh Save trận ${battleId} (SHA: ${data.postApplySha256.slice(0, 10)}).`;
+      `Đã chốt Save trận ${battleId} (SHA: ${data.postApplySha256.slice(0, 8)}).`;
   }
 }
 
-// App lifecycle hook (iOS Home button / visibilitychange)
 document.addEventListener('visibilitychange', () => {
   sendP2p({ type: 'APP_STATE', inBackground: document.hidden }).catch(() => {});
 });
