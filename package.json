@@ -1,0 +1,18 @@
+{
+  "name": "boundless-black-2-coop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Direct P2P (Wi-Fi / LAN / VPN / Port-Forward) Co-op Mod & Native/Desktop App for Pokémon Boundless Black 2 v1.0.8",
+  "scripts": {
+    "inspect:rom": "node tools/inspect-rom.mjs",
+    "inventory:rom": "node tools/build-rom-inventory.mjs",
+    "build:patch": "node tools/build-coop-rom-patch.mjs",
+    "start": "node app/desktop-app.mjs --profile player1 --port 4101 --p2p-port 7777 --open",
+    "launch:p1": "node app/desktop-app.mjs --profile player1 --port 4101 --p2p-port 7777 --open",
+    "launch:p2": "node app/desktop-app.mjs --profile player2 --port 4102 --p2p-port 7778 --open",
+    "launch:p3": "node app/desktop-app.mjs --profile player3 --port 4103 --p2p-port 7779 --open",
+    "test:m1": "node tests/m1-boot-solo-save.mjs",
+    "test:coop": "node tests/m2-m3-p2p-coop-e2e.mjs"
+  }
+}

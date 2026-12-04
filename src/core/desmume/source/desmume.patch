@@ -1,0 +1,3171 @@
+diff --git a/desmume/src/GPU.cpp b/desmume/src/GPU.cpp
+index b6aed0d8..940b193c 100644
+--- a/desmume/src/GPU.cpp
++++ b/desmume/src/GPU.cpp
+@@ -7049,9 +7049,15 @@ u16* GPUEngineA::Get3DFramebuffer16() const
+ 	return this->_3DFramebuffer16;
+ }
+ 
+-bool GPUEngineA::IsLineCaptureNative(const size_t blockID, const size_t blockLine)
++bool GPUEngineA::IsLineCaptureNative(size_t blockID, size_t blockLine)
+ {
+-	return this->_isLineCaptureNative[blockID][blockLine];
++	// linkcable.app: a direct-color bitmap BG that starts partway into a block asks for lines past its end (indexNative +
++	// blockLine, up to 446). Those are the next block's (VRAM A-D lie end to end); past the last there's nothing captured.
++	// Read as asked, _isLineCaptureNative[3][256+] overran into the capture pointers after it, and the write in
++	// VerifyVRAMLineDidChange corrupted one: "memory access out of bounds" every frame after, the game stopped.
++	blockID += blockLine / GPU_VRAM_BLOCK_LINES;
++	blockLine %= GPU_VRAM_BLOCK_LINES;
++	return (blockID >= 4) || this->_isLineCaptureNative[blockID][blockLine];
+ }
+ 
+ void* GPUEngineA::GetCustomVRAMBlockPtr(const size_t blockID)
+@@ -7140,7 +7146,7 @@ void GPUEngineA::ResetDisplayCaptureEnable()
+ 	}
+ }
+ 
+-bool GPUEngineA::VerifyVRAMLineDidChange(const size_t blockID, const size_t l)
++bool GPUEngineA::VerifyVRAMLineDidChange(size_t blockID, size_t l)
+ {
+ 	// This method must be called for ALL instances where captured lines in VRAM may be read back.
+ 	//
+@@ -7148,7 +7154,10 @@ bool GPUEngineA::VerifyVRAMLineDidChange(const size_t blockID, const size_t l)
+ 	// capture time and read time. If the captured line has changed, then we need to fallback to using the
+ 	// native captured line instead.
+ 	
+-	if (this->_isLineCaptureNative[blockID][l])
++	// linkcable.app: a line past its block's end is the next block's (see IsLineCaptureNative).
++	blockID += l / GPU_VRAM_BLOCK_LINES;
++	l %= GPU_VRAM_BLOCK_LINES;
++	if (blockID >= 4 || this->_isLineCaptureNative[blockID][l])
+ 	{
+ 		return false;
+ 	}
+@@ -7491,8 +7500,10 @@ void GPUEngineA::_RenderLine_DisplayCapture(const GPUEngineCompositorInfo &compI
+ 	const IOREG_DISPCNT &DISPCNT = this->_IORegisterMap->DISPCNT;
+ 	const IOREG_DISPCAPCNT &DISPCAPCNT = this->_IORegisterMap->DISPCAPCNT;
+ 	
+-	const size_t writeLineIndexWithOffset = (DISPCAPCNT.VRAMWriteOffset * 64) + compInfo.line.indexNative;
+-	const size_t readLineIndexWithOffset = (this->_dispCapCnt.readOffset * 64) + compInfo.line.indexNative;
++	// linkcable.app: wrapped within the block, as the pixel offsets below are (offset 3 * 64 + line 191 = 383 indexed
++	// _isLineCaptureNative past its block, and past the array into the capture pointers after it for block 3).
++	const size_t writeLineIndexWithOffset = ((DISPCAPCNT.VRAMWriteOffset * 64) + compInfo.line.indexNative) % GPU_VRAM_BLOCK_LINES;
++	const size_t readLineIndexWithOffset = ((this->_dispCapCnt.readOffset * 64) + compInfo.line.indexNative) % GPU_VRAM_BLOCK_LINES;
+ 	
+ 	const bool isReadDisplayLineNative = this->_isLineRenderNative[compInfo.line.indexNative];
+ 	const bool isRead3DLineNative = CurrentRenderer->IsFramebufferNativeSize();
+diff --git a/desmume/src/MMU.cpp b/desmume/src/MMU.cpp
+index ebbaafeb..1c35c37d 100644
+--- a/desmume/src/MMU.cpp
++++ b/desmume/src/MMU.cpp
+@@ -2148,6 +2148,17 @@ void DmaController::write32(const u32 val)
+ 	if(procnum==ARMCPU_ARM7) _startmode &= 6;
+ 	irq = BIT14(valhi);
+ 	enable = BIT15(valhi);
++	//the first few, for the page to report (src/ds/emulator.ts): which code set it up is unknown
++	static int invalidSources = 0;
++	if(enable && sar == EDMASourceUpdate_Invalid && invalidSources < 3)
++	{
++		invalidSources++;
++		armcpu_t &cpu = procnum == ARMCPU_ARM9 ? NDS_ARM9 : NDS_ARM7;
++		//and r4 and the top of the stack: return addresses up the calls that led here (a bad pointer written over these registers)
++		printf("DMA source mode 3: ARM%c channel %d control %08X source %08X destination %08X pc %08X lr %08X r4 %08X sp %08X stack", procnum == ARMCPU_ARM9 ? '9' : '7', chan, val, saddr_user, daddr_user, cpu.instruct_adr, cpu.R[14], cpu.R[4], cpu.R[13]);
++		for(int i = 0; i < 16; i++) printf(" %08X", _MMU_read32(procnum, MMU_AT_DEBUG, cpu.R[13] + i * 4));
++		printf("\n");
++	}
+ 
+ 	//printf("ARM%c DMA%d WRITE %08X count %08X, %08X -> %08X\n", procnum?'7':'9', chan, val, wordcount, saddr_user, daddr_user);
+ 
+@@ -2295,7 +2306,7 @@ void DmaController::doCopy()
+ 		case EDMASourceUpdate_Increment : srcinc = sz; break;
+ 		case EDMASourceUpdate_Decrement : srcinc = (u32)-(s32)sz; break;
+ 		case EDMASourceUpdate_Fixed		: srcinc = 0; break;
+-		case EDMASourceUpdate_Invalid   : bogarted = true; break;
++		case EDMASourceUpdate_Invalid   : srcinc = sz; break; //prohibited, but a game may do it: increments, as melonDS has it (asserting here froze Black 2/White 2 Co-op battles)
+ 		default: bogarted = true; break;
+ 	}
+ 
+diff --git a/desmume/src/NDSSystem.cpp b/desmume/src/NDSSystem.cpp
+index ca171aaa..1f599636 100644
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -1265,6 +1265,9 @@ struct Sequencer
+ 	}
+ 
+ } sequencer;
++#ifdef HAVE_JIT
++bool *jit_reschedule_flag() { return &sequencer.reschedule; }
++#endif
+ 
+ void NDS_RescheduleGXFIFO(u32 cost)
+ {
+@@ -1960,7 +1963,23 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
+ 				arm9log();
+ 				debug();
+ #ifdef HAVE_JIT
+-				arm9 += armcpu_exec<ARMCPU_ARM9,jit>();
++				if (jit)
++				{
++					// The JIT (arm_jit_wasm.cpp): the ARM9's blocks back to back until it's a slice (jitSlice) ahead of the
++					// ARM7 or an event is due. Swapping CPUs after every block (as the interpreter does after every instruction)
++					// would end each compiled region after a block or two.
++					const s32 limit = doarm7 ? std::min(arm7 + jitSlice, s32next - 1) : s32next - 1;
++					JitContext &ctx = jitContext[ARMCPU_ARM9];
++					ctx.timerBase = nds_timer_base; ctx.other = doarm7 ? arm7 : 0x7FFFFFFF; ctx.limit = limit;
++					do
++					{
++						ctx.start = arm9;
++						arm9 += armcpu_exec<ARMCPU_ARM9,true>();
++						nds_timer = nds_timer_base + minarmtime<doarm9,doarm7>(arm9,arm7);
++					} while (arm9 <= limit && !sequencer.reschedule && execute && !(NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) && !nds.freezeBus);
++				}
++				else
++					arm9 += armcpu_exec<ARMCPU_ARM9,jit>();
+ #else
+ 				arm9 += armcpu_exec<ARMCPU_ARM9>();
+ #endif
+@@ -2001,7 +2020,20 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
+ 			{
+ 				arm7log();
+ #ifdef HAVE_JIT
+-				arm7 += (armcpu_exec<ARMCPU_ARM7,jit>()<<1);
++				if (jit)
++				{
++					const s32 limit = doarm9 ? std::min(arm9 + jitSlice, s32next - 1) : s32next - 1;
++					JitContext &ctx = jitContext[ARMCPU_ARM7];
++					ctx.timerBase = nds_timer_base; ctx.other = doarm9 ? arm9 : 0x7FFFFFFF; ctx.limit = limit;
++					do
++					{
++						ctx.start = arm7;
++						arm7 += (armcpu_exec<ARMCPU_ARM7,true>()<<1);
++						nds_timer = nds_timer_base + minarmtime<doarm9,doarm7>(arm9,arm7);
++					} while (arm7 <= limit && !sequencer.reschedule && execute && !(NDS_ARM7.freeze & (CPU_FREEZE_WAIT_IRQ|CPU_FREEZE_OVERCLOCK_HACK)) && !nds.freezeBus);
++				}
++				else
++					arm7 += (armcpu_exec<ARMCPU_ARM7,jit>()<<1);
+ #else
+ 				arm7 += (armcpu_exec<ARMCPU_ARM7>()<<1);
+ #endif
+@@ -2863,17 +2895,30 @@ void ClearAutoHold(void) {
+ //convert a 12.4 screen coordinate to an ADC value.
+ //the desmume host system will track the screen coordinate, but the hardware should be receiving the raw ADC values.
+ //so we'll need to use this to simulate the ADC values corresponding to the desired screen coords, based on the current TSC calibrations
++// The calibration NDS_Reset read from the firmware user settings' copy in RAM, or, when that has no span (none valid
++// there at that reset), the dummy firmware's own: the conversions below divide by it, and a tap was a divide by zero
++// that then failed every frame (Black 2 and Black Randomizer, 11-26/27).
++static const TSCalInfo &touchCal()
++{
++	static TSCalInfo dummy;
++	if (TSCal.adc.width && TSCal.adc.height && TSCal.scr.width && TSCal.scr.height) return TSCal;
++	dummy.adc.x1 = 0x200; dummy.adc.x2 = 0xE00; dummy.adc.y1 = 0x200; dummy.adc.y2 = 0x800; dummy.adc.width = 0xC00; dummy.adc.height = 0x600;
++	dummy.scr.x1 = 0x21; dummy.scr.x2 = 0xE1; dummy.scr.y1 = 0x21; dummy.scr.y2 = 0x81; dummy.scr.width = 0xC0; dummy.scr.height = 0x60;
++	return dummy;
++}
+ u16 NDS_getADCTouchPosX(int scrX_lsl4)
+ {
++	const TSCalInfo &cal = touchCal();
+ 	scrX_lsl4 >>= 4;
+-	int rv = ((scrX_lsl4 - TSCal.scr.x1 + 1) * TSCal.adc.width) / TSCal.scr.width + TSCal.adc.x1;
++	int rv = ((scrX_lsl4 - cal.scr.x1 + 1) * cal.adc.width) / cal.scr.width + cal.adc.x1;
+ 	rv = min(0xFFF, max(0, rv));
+ 	return (u16)(rv);
+ }
+ u16 NDS_getADCTouchPosY(int scrY_lsl4)
+ {
++	const TSCalInfo &cal = touchCal();
+ 	scrY_lsl4 >>= 4;
+-	int rv = ((scrY_lsl4 - TSCal.scr.y1 + 1) * TSCal.adc.height) / TSCal.scr.height + TSCal.adc.y1;
++	int rv = ((scrY_lsl4 - cal.scr.y1 + 1) * cal.adc.height) / cal.scr.height + cal.adc.y1;
+ 	rv = min(0xFFF, max(0, rv));
+ 	return (u16)(rv);
+ }
+diff --git a/desmume/src/NDSSystem.h b/desmume/src/NDSSystem.h
+index 073ed642..a399d24f 100644
+--- a/desmume/src/NDSSystem.h
++++ b/desmume/src/NDSSystem.h
+@@ -600,7 +600,7 @@ extern struct TCommonSettings
+ 	
+ 	bool cheatsDisable;
+ 
+-	const int num_cores = 1;
++	int num_cores = 1; // linkcable.app: the 3D rasterizer's threads in a threaded build (main.cpp)
+ 	bool single_core() { return num_cores==1; }
+ 	bool rigorous_timing;
+ 
+diff --git a/desmume/src/ROMReader.cpp b/desmume/src/ROMReader.cpp
+index 0a51daca..f2319ee8 100644
+--- a/desmume/src/ROMReader.cpp
++++ b/desmume/src/ROMReader.cpp
+@@ -119,6 +119,10 @@ int STDROMReaderRead(void * file, void * buffer, u32 size)
+ {
+ 	int pos = ((STDROMReaderData*)file)->pos;
+ 	int read = size;
++	// Past the end (a trimmed ROM, as Randomizers write: Slot1Comp_Rom masks card reads to the chip's size, not the
++	// file's): nothing read, GameInfo::readROM pads it with 0xFF as a padded dump has. romLen - pos went negative and
++	// memcpy ran off the heap ("memory access out of bounds", Black 2/White 2 Randomizer, 11-27).
++	if (pos < 0 || pos >= romLen) return 0;
+ 	if (pos + read > romLen)  {
+ 		read = romLen - pos;
+ 	}
+diff --git a/desmume/src/SPU.cpp b/desmume/src/SPU.cpp
+index b5a63a88..8240d6a1 100644
+--- a/desmume/src/SPU.cpp
++++ b/desmume/src/SPU.cpp
+@@ -363,9 +363,19 @@ void SPU_struct::ShutUp()
+ 		 channels[i].status = CHANSTAT_STOPPED;
+ }
+ 
++// Every channel's pitch times this (setSpuPitch): linkcable.app's Music at 1x plays the sound 1/speed as fast and as
++// high while the game runs at speed, then speeds the output back up, so it comes out exactly as at 1x.
++static double spuPitch = 1.0;
++
+ static FORCEINLINE void adjust_channel_timer(channel_struct *chan)
+ {
+-	chan->sampinc = (((double)ARM7_CLOCK) / (DESMUME_SAMPLE_RATE * 2)) / (double)(0x10000 - chan->timer);
++	chan->sampinc = spuPitch * (((double)ARM7_CLOCK) / (DESMUME_SAMPLE_RATE * 2)) / (double)(0x10000 - chan->timer);
++}
++
++extern "C" void setSpuPitch(double pitch)
++{
++	spuPitch = pitch;
++	if (SPU_core) for (int i = 0; i < 16; i++) adjust_channel_timer(&SPU_core->channels[i]);
+ }
+ 
+ void SPU_struct::KeyProbe(int chan_num)
+diff --git a/desmume/src/arm_jit.h b/desmume/src/arm_jit.h
+index 60f07adb..c3e297f3 100644
+--- a/desmume/src/arm_jit.h
++++ b/desmume/src/arm_jit.h
+@@ -29,7 +29,15 @@ typedef u32 (FASTCALL* ArmOpCompiled)();
+ void arm_jit_reset(bool enable, bool suppress_msg = false);
+ void arm_jit_close();
+ void arm_jit_sync();
+-template<int PROCNUM> u32 arm_jit_compile();
++template<int PROCNUM> u32 arm_jit_compile();
++template<int PROCNUM> u32 arm_jit_run(uintptr_t f); // arm_jit_wasm.cpp: runs what JIT_COMPILED_FUNC holds
++void arm_jit_verify(); // arm_jit_wasm.cpp: drops blocks whose code changed in main RAM behind the MMU's back
++// What a compiled region needs to run blocks back to back as NDSSystem.cpp's loop would: that CPU's time at entry,
++// the other's (it stops at min(other, next event - 1) = limit), and nds_timer's base (updated between blocks).
++struct JitContext { u64 timerBase; s32 start; s32 other; s32 limit; s32 pad; };
++extern JitContext jitContext[2];
++bool *jit_reschedule_flag(); // NDSSystem.cpp's sequencer.reschedule
++extern s32 jitSlice; // arm_jit_wasm.cpp: how far (ARM9 cycles) one CPU may run ahead of the other between swaps
+ 
+ //#define MAPPED_JIT_FUNCS: to define or not to define?
+ //* x86 windows seems faster with NON-DEFINED
+@@ -50,7 +58,7 @@ template<int PROCNUM> u32 arm_jit_compile();
+ struct JIT_struct 
+ {
+ 	// only include the memory types that code can execute from
+-	uintptr_t MAIN_MEM[16*1024*1024/2];
++	uintptr_t MAIN_MEM[4*1024*1024/2 + 2]; // arm_jit_wasm.cpp: a retail DS's 4 MB (+2: a write's second slot at the end)
+ 	uintptr_t SWIRAM[0x8000/2];
+ 	uintptr_t ARM9_ITCM[0x8000/2];
+ 	uintptr_t ARM9_LCDC[0xA4000/2];
+diff --git a/desmume/src/arm_jit_wasm.cpp b/desmume/src/arm_jit_wasm.cpp
+new file mode 100644
+index 00000000..8a25922f
+--- /dev/null
++++ b/desmume/src/arm_jit_wasm.cpp
+@@ -0,0 +1,1963 @@
++/*	A JIT for the WebAssembly build (linkcable.app), in place of arm_jit.cpp's x86 one (asmjit can't target wasm).
++	Copyright (C) 2026 linkcable.app. GPL-2.0-or-later, as DeSmuME.
++
++	Same plumbing as arm_jit.cpp: JIT_COMPILED_FUNC(adr) holds what runs the block starting at adr, and MMU writes
++	clear it (MMU.h, MMU.cpp). An entry is a JitBlock pointer, or JIT_INTERPRET for code rewritten too often to be
++	worth decoding (one instruction interpreted per call, arm_jit.cpp's op_decode).
++
++	Two tiers:
++	- A block's first run interprets it while decoding it (as arm_jit.cpp does). Later runs execute the decoded
++	  instructions (run_block): the interpreter's own handlers, minus its per-instruction fetch, decode and prefetch.
++	- A block run HOT times is compiled to a WebAssembly function at the next frame's start (arm_jit_verify), many
++	  blocks to a module, and put in the function table: common instructions as native code, loads and stores through
++	  C helpers (the MMU's semantics and cycle counts), the rest by calling the interpreter's handler.
++
++	Cycles follow arm_jit.cpp: fixed-cycle instructions count their attribute cycles, the rest what they return; no
++	fetch cycles. Both tiers count alike.
++
++	Writes the page makes into main RAM (Speed Up patches, ROM fixes) bypass the MMU, so arm_jit_verify(), called
++	before every frame, also drops blocks whose code no longer matches main RAM.
++*/
++
++#include "types.h"
++
++#ifdef HAVE_JIT
++#include <emscripten.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vector>
++#include <algorithm>
++#include "utils/bits.h"
++#include "armcpu.h"
++#include "instructions.h"
++#include "instruction_attributes.h"
++#include "MMU.h"
++#include "MMU_timing.h"
++#include "NDSSystem.h"
++#include "arm_jit.h"
++
++u32 saveBlockSizeJIT = 0;
++JitContext jitContext[2];
++s32 jitSlice = 256;
++
++CACHE_ALIGN JIT_struct JIT;
++uintptr_t *JIT_struct::JIT_MEM[2][0x4000] = {{0}};
++
++#define DUP2(x) x, x
++static uintptr_t *JIT_MEM[2][32] = {
++	{ // arm9
++		DUP2(JIT.ARM9_ITCM), DUP2(JIT.ARM9_ITCM), DUP2(JIT.MAIN_MEM), DUP2(JIT.SWIRAM),
++		DUP2(NULL), DUP2(NULL), NULL, JIT.ARM9_LCDC, DUP2(NULL),
++		DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(JIT.ARM9_BIOS)
++	},
++	{ // arm7
++		DUP2(JIT.ARM7_BIOS), DUP2(NULL), DUP2(JIT.MAIN_MEM), JIT.SWIRAM, JIT.ARM7_ERAM,
++		NULL, JIT.ARM7_WIRAM, DUP2(NULL), JIT.ARM7_WRAM, NULL, DUP2(NULL),
++		DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL), DUP2(NULL)
++	}
++};
++static u32 JIT_MASK[2][32] = {
++	{
++		DUP2(0x00007FFF), DUP2(0x00007FFF), DUP2(0x003FFFFF), DUP2(0x00007FFF),
++		DUP2(0), DUP2(0), 0, 0x000FFFFF, DUP2(0),
++		DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0x00007FFF)
++	},
++	{
++		DUP2(0x00003FFF), DUP2(0), DUP2(0x003FFFFF), 0x00007FFF, 0x0000FFFF,
++		0, 0x0000FFFF, DUP2(0), 0x0003FFFF, 0, DUP2(0),
++		DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0), DUP2(0)
++	}
++};
++
++static void init_jit_mem()
++{
++	static bool inited = false;
++	if (inited) return;
++	inited = true;
++	for (int proc = 0; proc < 2; proc++)
++		for (int i = 0; i < 0x4000; i++)
++			JIT.JIT_MEM[proc][i] = JIT_MEM[proc][i >> 9] ? JIT_MEM[proc][i >> 9] + (((i << 14) & JIT_MASK[proc][i >> 9]) >> 1) : NULL;
++}
++
++static u8 recompile_counts[(1 << 26) / 16];
++static u32 stats[16]; // debugging (jitDebug 8+): decodes, code changed, resets, single interpreted, set mismatches, wasm compiled, wasm modules
++
++#define JIT_INTERPRET ((uintptr_t)1)
++static const u32 HOT = 16; // runs of a block before it's compiled to WebAssembly
++static bool wasmOn = true;
++
++enum
++{
++	F_COND = 1,      // conditional: skipped (1 cycle) when the condition fails
++	F_VARIABLE = 16, // the handler's return value is its cycles
++};
++
++struct JitInsn
++{
++	OpFunc fn;
++	u32 opcode;
++	u8 flags;
++	u8 cycles; // fixed cycles when executed (F_VARIABLE: none)
++	u16 pad;
++};
++
++struct JitBlock
++{
++	u32 adr;
++	u16 count;
++	u8 thumb;
++	u8 proc;
++	u32 constCycles; // the cycles of every unconditional fixed-cycle instruction, plus 1 per conditional one
++	u32 hits;        // runs so far, until compiled
++	u32 fn;          // its region's function (table index), 0 if none
++	u32 entry;       // ... and its index there
++	u32 region;      // ... and the region's (regions)
++	JitInsn insn[1];
++};
++
++// Blocks live in one arena; when it fills, every block goes.
++static const size_t ARENA_SIZE = 8 << 20;
++static u8 *arena;
++static size_t arenaUsed;
++static std::vector<JitBlock *> blocks; // every block decoded since the last reset (some since replaced)
++static std::vector<JitBlock *> hot;    // blocks to compile at the next frame's start
++static std::vector<u32> freeSlots;     // function table slots no block uses
++
++static u32 attributes(bool thumb, u32 opcode)
++{
++	return thumb ? thumb_attributes[opcode >> 6] : instruction_attributes[INSTRUCTION_INDEX(opcode)];
++}
++
++static bool is_branch(bool thumb, u32 opcode)
++{
++	u32 x = attributes(thumb, opcode);
++	if (thumb)
++	{
++		if (x & MERGE_NEXT) return false;
++		return (x & BRANCH_ALWAYS) || ((x & BRANCH_POS0) && ((opcode & 7) | ((opcode >> 4) & 8)) == 15) || (x & BRANCH_SWI) || (x & JIT_BYPASS);
++	}
++	return (x & BRANCH_ALWAYS) || ((x & BRANCH_POS12) && REG_POS(opcode, 12) == 15) || ((x & BRANCH_LDM) && BIT15(opcode)) || (x & BRANCH_SWI) || (x & JIT_BYPASS)
++		// MCR ends a block: the ARM9's halt (wait for IRQ) is an MCR, and nothing after it may run before the IRQ
++		|| (opcode & 0x0F100010) == 0x0E000010;
++}
++
++static bool is_conditional(bool thumb, u32 opcode)
++{
++	return !thumb && !(CONDITION(opcode) == 0xE || (CONDITION(opcode) == 0xF && CODE(opcode) == 5));
++}
++
++static int fixed_cycles(bool thumb, u32 opcode, armcpu_t *c)
++{
++	u32 x = attributes(thumb, opcode);
++	u32 n = x & INSTR_CYCLES_MASK;
++	if (n == INSTR_CYCLES_VARIABLE)
++		return ((x & BRANCH_SWI) && !c->swi_tab) ? 3 : 0;
++	if (is_branch(thumb, opcode) && !(x & (BRANCH_ALWAYS | BRANCH_LDM))) n += 2;
++	return n;
++}
++
++// One instruction at instruct_adr, interpreted (arm_jit.cpp's OP_DECODE).
++template<int PROCNUM, int thumb>
++static u32 interpret_one()
++{
++	armcpu_t *c = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
++	u32 adr = c->instruct_adr, cycles;
++	if (thumb)
++	{
++		c->next_instruction = adr + 2;
++		c->R[15] = adr + 4;
++		u32 opcode = _MMU_read16<PROCNUM, MMU_AT_CODE>(adr);
++		cycles = thumb_instructions_set[PROCNUM][opcode >> 6](opcode);
++	}
++	else
++	{
++		c->next_instruction = adr + 4;
++		c->R[15] = adr + 8;
++		u32 opcode = _MMU_read32<PROCNUM, MMU_AT_CODE>(adr);
++		if (CONDITION(opcode) == 0xE || TEST_COND(CONDITION(opcode), CODE(opcode), c->CPSR))
++			cycles = arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(opcode)](opcode);
++		else
++			cycles = 1;
++	}
++	c->instruct_adr = c->next_instruction;
++	return cycles;
++}
++
++template<int PROCNUM>
++static u32 run_block(const JitBlock *b)
++{
++	armcpu_t *c = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
++	const u32 size = b->thumb ? 2 : 4;
++	u32 total = b->constCycles;
++	u32 adr = b->adr;
++	const JitInsn *in = b->insn, *end = in + b->count;
++	for (; in < end; in++, adr += size)
++	{
++		u8 f = in->flags;
++		// The interpreter's handlers see what armcpu_exec leaves: the PC (branches add to R15), the next instruction
++		// (BL's link, the block's end) and this instruction's address (the BIOS's waits rewind to it).
++		c->instruct_adr = adr;
++		c->next_instruction = adr + size;
++		c->R[15] = adr + 2 * size;
++		if ((f & F_COND) && !TEST_COND(CONDITION(in->opcode), CODE(in->opcode), c->CPSR)) continue;
++		u32 n = in->fn(in->opcode);
++		if (f & F_VARIABLE) total += n - ((f & F_COND) ? 1 : 0);
++		else if (f & F_COND) total += in->cycles - 1;
++	}
++	c->instruct_adr = c->next_instruction;
++	return total;
++}
++
++//=====================================================================================================================
++//   WebAssembly
++//=====================================================================================================================
++
++// The module's imports: our memory and function table. Chrome refuses a synchronous compile over 4 KB on the main
++// thread, so a module stays under that.
++// Chrome refuses a synchronous compile over 4 KB on the main thread unless the page is cross-origin isolated (ours
++// is, for mGBA's threads): bigger modules mean bigger regions. jitDebug sets another limit.
++static u32 MODULE_MAX = 65536;
++
++EM_JS(int, jit_js_grow, (int n), {
++	try { return wasmTable.grow(n); } catch (e) { return -1; }
++});
++
++EM_JS(int, jit_js_load, (const u8 *bytes, int len, const u32 *slots, int n), {
++	try {
++		const code = HEAPU8.slice(bytes, bytes + len);
++		if (globalThis.jitDump) globalThis.jitDump(code);
++		const module = new WebAssembly.Module(code);
++		const instance = new WebAssembly.Instance(module, { e: { m: wasmMemory, t: wasmTable } });
++		for (let i = 0; i < n; i++) wasmTable.set(HEAPU32[(slots >> 2) + i], instance.exports['' + i]);
++		return 1;
++	} catch (e) {
++		err('JIT module failed: ' + e);
++		return 0;
++	}
++});
++
++static u32 alloc_slot()
++{
++	if (freeSlots.empty())
++	{
++		const int N = 256;
++		int base = jit_js_grow(N);
++		if (base < 0) return 0;
++		for (int i = N - 1; i >= 0; i--) freeSlots.push_back(base + i);
++	}
++	u32 s = freeSlots.back();
++	freeSlots.pop_back();
++	return s;
++}
++
++// --- load and store helpers, called from generated code: the interpreter's memory access and cycles ---
++#define FN_INDEX(f) ((u32)(uintptr_t)(f))
++
++template<int P> static u32 h_ld32(u32 a, u32 dst) { u32 v = _MMU_read32<P>(a & 0xFFFFFFFC); *(u32 *)(uintptr_t)dst = ROR(v, 8 * (a & 3)); return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(3, a); }
++// Thumb LDR [Rb, #imm] / [Rb, Ro]: the interpreter times it at (adr & 3) * 8, not the address (thumb_instructions.cpp)
++template<int P> static u32 h_ld32t(u32 a, u32 dst) { u32 v = _MMU_read32<P>(a & 0xFFFFFFFC); *(u32 *)(uintptr_t)dst = ROR(v, 8 * (a & 3)); return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(3, (a & 3) * 8); }
++// LDR PC: the handler counts 5 ALU cycles, not 3
++template<int P> static u32 h_ld32pc(u32 a, u32 dst) { u32 v = _MMU_read32<P>(a & 0xFFFFFFFC); *(u32 *)(uintptr_t)dst = ROR(v, 8 * (a & 3)); return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(5, a); }
++template<int P> static u32 h_ld32n(u32 a, u32 dst) { *(u32 *)(uintptr_t)dst = _MMU_read32<P>(a & 0xFFFFFFFC); return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(3, a); }
++template<int P> static u32 h_ld16(u32 a, u32 dst) { *(u32 *)(uintptr_t)dst = _MMU_read16<P>(a & 0xFFFFFFFE); return MMU_aluMemAccessCycles<P, 16, MMU_AD_READ>(3, a); }
++template<int P> static u32 h_lds16(u32 a, u32 dst) { *(u32 *)(uintptr_t)dst = (s32)(s16)_MMU_read16<P>(a & 0xFFFFFFFE); return MMU_aluMemAccessCycles<P, 16, MMU_AD_READ>(3, a); }
++template<int P> static u32 h_ld8(u32 a, u32 dst) { *(u32 *)(uintptr_t)dst = _MMU_read08<P>(a); return MMU_aluMemAccessCycles<P, 8, MMU_AD_READ>(3, a); }
++template<int P> static u32 h_lds8(u32 a, u32 dst) { *(u32 *)(uintptr_t)dst = (s32)(s8)_MMU_read08<P>(a); return MMU_aluMemAccessCycles<P, 8, MMU_AD_READ>(3, a); }
++template<int P> static u32 h_st32(u32 a, u32 v) { _MMU_write32<P>(a & 0xFFFFFFFC, v); return MMU_aluMemAccessCycles<P, 32, MMU_AD_WRITE>(2, a); }
++template<int P> static u32 h_st16(u32 a, u32 v) { _MMU_write16<P>(a & 0xFFFFFFFE, (u16)v); return MMU_aluMemAccessCycles<P, 16, MMU_AD_WRITE>(2, a); }
++template<int P> static u32 h_st8(u32 a, u32 v) { _MMU_write08<P>(a, (u8)v); return MMU_aluMemAccessCycles<P, 8, MMU_AD_WRITE>(2, a); }
++
++enum { H_LD32, H_LD32T, H_LD32PC, H_LD32N, H_LD16, H_LDS16, H_LD8, H_LDS8, H_ST32, H_ST16, H_ST8, H_SWP32, H_SWP8, H_COUNT };
++// SWP/SWPB: read, then write the value; the read value to scratch (OP_SWP, OP_SWPB)
++static u32 swapScratch;
++template<int P> static u32 h_swp32(u32 a, u32 v)
++{
++	u32 t = ROR(_MMU_read32<P>(a & 0xFFFFFFFC), (a & 3) << 3);
++	_MMU_write32<P>(a & 0xFFFFFFFC, v);
++	swapScratch = t;
++	return MMU_aluMemCycles<P>(4, MMU_memAccessCycles<P, 32, MMU_AD_READ>(a) + MMU_memAccessCycles<P, 32, MMU_AD_WRITE>(a));
++}
++template<int P> static u32 h_swp8(u32 a, u32 v)
++{
++	u8 t = _MMU_read08<P>(a);
++	_MMU_write08<P>(a, (u8)v);
++	swapScratch = t;
++	return MMU_aluMemCycles<P>(4, MMU_memAccessCycles<P, 8, MMU_AD_READ>(a) + MMU_memAccessCycles<P, 8, MMU_AD_WRITE>(a));
++}
++typedef u32 (*MemHelper)(u32, u32);
++static const MemHelper helpers[2][H_COUNT] = {
++	{ h_ld32<0>, h_ld32t<0>, h_ld32pc<0>, h_ld32n<0>, h_ld16<0>, h_lds16<0>, h_ld8<0>, h_lds8<0>, h_st32<0>, h_st16<0>, h_st8<0>, h_swp32<0>, h_swp8<0> },
++	{ h_ld32<1>, h_ld32t<1>, h_ld32pc<1>, h_ld32n<1>, h_ld16<1>, h_lds16<1>, h_ld8<1>, h_lds8<1>, h_st32<1>, h_st16<1>, h_st8<1>, h_swp32<1>, h_swp8<1> },
++};
++
++// --- the binary format ---
++enum
++{
++	W_IF = 0x04, W_ELSE = 0x05, W_END = 0x0B, W_RETURN = 0x0F, W_CALL_INDIRECT = 0x11, W_DROP = 0x1A,
++	W_LGET = 0x20, W_LSET = 0x21, W_LTEE = 0x22,
++	W_LOAD = 0x28, W_LOAD8S = 0x2C, W_LOAD8U = 0x2D, W_LOAD16S = 0x2E, W_LOAD16U = 0x2F, W_STORE = 0x36, W_STORE8 = 0x3A, W_STORE16 = 0x3B,
++	W_CONST = 0x41,
++	W_EQZ = 0x45, W_EQ = 0x46, W_NE = 0x47, W_LTU = 0x49, W_GEU = 0x4F,
++	W_ADD = 0x6A, W_SUB = 0x6B, W_AND = 0x71, W_OR = 0x72, W_XOR = 0x73, W_SHL = 0x74, W_SHRS = 0x75, W_SHRU = 0x76, W_ROTR = 0x78,
++	W_VOID = 0x40, W_I32 = 0x7F,
++};
++enum { T_BLOCK, T_OP, T_MEM }; // () -> i32, (i32) -> i32, (i32, i32) -> i32
++// Locals: scratch values, CPSR, the flags while they're kept apart from it, the registers.
++enum { L_ENTRY, L_CYC, L_A, L_B, L_R, L_C, L_V, L_PSR, L_FN, L_FZ, L_FC, L_FV, L_ADDR, L_T, L_PC, L_BLK, L_BSTART, L_BUDGET, L_TT, L_REG, L_COUNT = L_REG + 15 };
++enum { FV = 1, FC = 2, FZ = 4, FN = 8, FALL = 15 }; // CPSR bits 28-31
++
++static u32 loadScratch; // where load helpers put the value, for the generated code to take
++static bool countExits = false; // debugging (jitDebug 32/33): why regions return: limit/event, no static target here, dynamic; blocks run
++static u32 exitCounts[8];
++static u32 idleCounts[4]; // measuring: cycles run in regions by the ARM9/ARM7, then in idle-shaped loops
++static bool countHandlers = false; // debugging (jitDebug 30): count the handler calls compiled code makes, by instruction
++static u32 handlerCounts[2][4096 + 1024];
++static bool inlineMem = true; // main RAM and DTCM accessed by the generated code itself (jitDebug 22/23)
++
++// A helper's cycles for an access at `a` (as it returns them)
++template<int P> static u32 mem_cycles_t(int h, u32 a)
++{
++	switch (h)
++	{
++		case H_LD32: case H_LD32N: return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(3, a);
++		case H_LD32T: return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(3, (a & 3) * 8);
++		case H_LD32PC: return MMU_aluMemAccessCycles<P, 32, MMU_AD_READ>(5, a);
++		case H_LD16: case H_LDS16: return MMU_aluMemAccessCycles<P, 16, MMU_AD_READ>(3, a);
++		case H_LD8: case H_LDS8: return MMU_aluMemAccessCycles<P, 8, MMU_AD_READ>(3, a);
++		case H_ST32: return MMU_aluMemAccessCycles<P, 32, MMU_AD_WRITE>(2, a);
++		case H_ST16: return MMU_aluMemAccessCycles<P, 16, MMU_AD_WRITE>(2, a);
++		default: return MMU_aluMemAccessCycles<P, 8, MMU_AD_WRITE>(2, a);
++	}
++}
++static u32 mem_cycles(int proc, int h, u32 a) { return proc ? mem_cycles_t<1>(h, a) : mem_cycles_t<0>(h, a); }
++
++struct Out
++{
++	std::vector<u8> v;
++	void b(u8 x) { v.push_back(x); }
++	void u(u32 x) { do { u8 c = x & 0x7F; x >>= 7; if (x) c |= 0x80; b(c); } while (x); }
++	void s(s32 x)
++	{
++		for (;;)
++		{
++			u8 c = x & 0x7F;
++			x >>= 7;
++			if ((x == 0 && !(c & 0x40)) || (x == -1 && (c & 0x40))) { b(c); return; }
++			b(c | 0x80);
++		}
++	}
++	void bytes(const std::vector<u8> &o) { v.insert(v.end(), o.begin(), o.end()); }
++	void name(const char *s) { u(strlen(s)); while (*s) b(*s++); }
++};
++
++// Emits one function's body. Registers the native code touches live in locals for the whole block (loaded at its
++// start, written back before a handler call and at the end); flags live in their own locals (L_FN/L_FZ hold the
++// result they come from, L_FC/L_FV 0 or 1) until something needs CPSR. An analysis pass (`analyze`) runs the same
++// emitters first, to learn each instruction's registers and flags.
++struct Gen
++{
++	Out o;
++	armcpu_t *c;
++	int proc;
++	bool thumb;
++	u32 adr; // the instruction being compiled
++
++	bool analyze = false;
++	u32 reads = 0, writes = 0; // analysis: flags read and set by the instruction
++	u16 regs = 0;              // analysis: registers it touches
++	u16 wregs = 0;             // analysis: ... and writes
++	u16 rregs = 0;             // analysis: ... and reads
++	bool stores = false;       // analysis: it writes memory
++	bool events = false;       // analysis: it can raise an event (the core loop must look)
++	bool inRegion = false;     // in a region: keeps nds_timer as the core loop would for helpers and handlers
++	u32 live = FALL;           // flags read after this instruction (else not worth computing)
++	u16 cached = 0;            // registers in locals for the block
++	u16 dirty = 0;             // ... changed since memory
++	u32 inLocal = 0;           // flags in L_FN.. rather than L_PSR
++	bool psrDirty = false;     // L_PSR changed since memory
++
++	u32 size() const { return thumb ? 2 : 4; }
++	u32 pc() const { return adr + 2 * size(); } // what R15 reads as
++	u32 R(int n) const { return (u32)(uintptr_t)&c->R[n]; }
++	u32 CPSR() const { return (u32)(uintptr_t)&c->CPSR.val; }
++	u32 NEXT() const { return (u32)(uintptr_t)&c->next_instruction; }
++	u32 ADR() const { return (u32)(uintptr_t)&c->instruct_adr; }
++	bool need(u32 f) const { return analyze || (live & f); }
++
++	void op(u8 x) { o.b(x); }
++	void k(s32 x) { o.b(W_CONST); o.s(x); }
++	void get(int l) { o.b(W_LGET); o.u(l); }
++	void set(int l) { o.b(W_LSET); o.u(l); }
++	void load(u32 addr) { k(0); o.b(W_LOAD); o.u(2); o.u(addr); }
++	// A store is: k(0) (the base), the value, then store(addr).
++	void store(u32 addr) { o.b(W_STORE); o.u(2); o.u(addr); }
++	void const_to(u32 addr, u32 v) { k(0); k(v); store(addr); }
++	void add_cycles(int n) { if (n) { get(L_CYC); k(n); op(W_ADD); set(L_CYC); } }
++	void add_cycles_stack() { get(L_CYC); op(W_ADD); set(L_CYC); } // adds the value on the stack
++
++	// registers
++	void reg(int n) { if (n == 15) { k(pc()); return; } regs |= 1 << n; rregs |= 1 << n; get(L_REG + n); }
++	void set_reg(int n) { regs |= 1 << n; wregs |= 1 << n; dirty |= 1 << n; set(L_REG + n); } // from the stack
++	// BX/BLX to the value on the stack: Thumb from bit 0, the target aligned for it (the handlers' masks; Thumb's BLX
++	// only clears bit 0)
++	void branch_exchange(bool clearBit0Only = false)
++	{
++		set(L_T);
++		get(L_PSR); k(~0x20); op(W_AND); get(L_T); k(1); op(W_AND); k(5); op(W_SHL); op(W_OR); set(L_PSR);
++		psrDirty = true;
++		if (clearBit0Only) { get(L_T); k(~1); op(W_AND); set(L_PC); return; }
++		get(L_T); k(0xFFFFFFFC); get(L_T); k(1); op(W_AND); k(1); op(W_SHL); op(W_OR); op(W_AND); set(L_PC);
++	}
++	void reg_from(int n, int l) { get(l); set_reg(n); }
++	void to_reg(int n) { if (n == 15) set(L_T); else set_reg(n); } // a loaded PC goes to L_T
++	void flush_regs() { for (int n = 0; n < 15; n++) if (dirty & (1 << n)) { k(0); get(L_REG + n); store(R(n)); } dirty = 0; }
++	void load_regs() { for (int n = 0; n < 15; n++) if (cached & (1 << n)) { load(R(n)); set(L_REG + n); } }
++
++	// flags
++	void get_flag(u32 f) // 0 or 1
++	{
++		reads |= f;
++		if (inLocal & f)
++		{
++			if (f == FN) { get(L_FN); k(31); op(W_SHRU); }
++			else if (f == FZ) { get(L_FZ); op(W_EQZ); }
++			else get(f == FC ? L_FC : L_FV);
++			return;
++		}
++		int bit = f == FN ? 31 : f == FZ ? 30 : f == FC ? 29 : 28;
++		get(L_PSR); k(bit); op(W_SHRU); if (bit != 31) { k(1); op(W_AND); }
++	}
++	// Sets the flags in `f` from L_R (N, Z), L_C and L_V; only those read later get computed.
++	void set_flags(u32 f)
++	{
++		writes |= f;
++		if (analyze) return;
++		if (f & live & FN) { get(L_R); set(L_FN); }
++		if (f & live & FZ) { get(L_R); set(L_FZ); }
++		if (f & live & FC) { get(L_C); set(L_FC); }
++		if (f & live & FV) { get(L_V); set(L_FV); }
++		inLocal |= f & live;
++		if (f & live) psrDirty = true;
++	}
++	void carry_to_c() { get_flag(FC); set(L_C); } // L_C = the current C
++	// The flags kept apart, back into L_PSR
++	void materialize()
++	{
++		if (!inLocal) return;
++		get(L_PSR); k(~(inLocal << 28)); op(W_AND);
++		if (inLocal & FN) { get(L_FN); k(0x80000000); op(W_AND); op(W_OR); }
++		if (inLocal & FZ) { get(L_FZ); op(W_EQZ); k(30); op(W_SHL); op(W_OR); }
++		if (inLocal & FC) { get(L_FC); k(29); op(W_SHL); op(W_OR); }
++		if (inLocal & FV) { get(L_FV); k(28); op(W_SHL); op(W_OR); }
++		set(L_PSR);
++		inLocal = 0;
++	}
++	void flush_psr() { materialize(); if (psrDirty) { k(0); get(L_PSR); store(CPSR()); psrDirty = false; } }
++	void load_psr() { load(CPSR()); set(L_PSR); inLocal = 0; psrDirty = false; }
++	void flush() { flush_regs(); flush_psr(); }
++	void reload() { load_regs(); load_psr(); }
++
++	// The condition (0-13) as 0 or 1, from the flags wherever they are
++	void cond_expr(u32 cond)
++	{
++		switch (cond >> 1)
++		{
++			case 0: get_flag(FZ); break;
++			case 1: get_flag(FC); break;
++			case 2: get_flag(FN); break;
++			case 3: get_flag(FV); break;
++			case 4: get_flag(FC); get_flag(FZ); op(W_EQZ); op(W_AND); break; // HI
++			case 5: get_flag(FN); get_flag(FV); op(W_EQ); break;             // GE
++			case 6: get_flag(FZ); op(W_EQZ); get_flag(FN); get_flag(FV); op(W_EQ); op(W_AND); break; // GT
++		}
++		if (cond & 1) op(W_EQZ);
++	}
++
++	// L_R = L_A + L_B, with the C and V an add sets (if read later)
++	void add_ab(u32 f)
++	{
++		get(L_A); get(L_B); op(W_ADD); set(L_R);
++		if ((f & FC) && need(FC)) { get(L_R); get(L_A); op(W_LTU); set(L_C); }
++		if ((f & FV) && need(FV)) { get(L_A); get(L_R); op(W_XOR); get(L_B); get(L_R); op(W_XOR); op(W_AND); k(31); op(W_SHRU); set(L_V); }
++	}
++	// L_R = L_A - L_B, with the C (no borrow) and V a subtract sets
++	void sub_ab(u32 f)
++	{
++		get(L_A); get(L_B); op(W_SUB); set(L_R);
++		if ((f & FC) && need(FC)) { get(L_A); get(L_B); op(W_GEU); set(L_C); }
++		if ((f & FV) && need(FV)) { get(L_A); get(L_B); op(W_XOR); get(L_A); get(L_R); op(W_XOR); op(W_AND); k(31); op(W_SHRU); set(L_V); }
++	}
++
++	// helper(address, value or the scratch's address) -> cycles; leaves the cycles on the stack
++	void call_mem(int h) { update_timer(); k(FN_INDEX(helpers[proc][h])); o.b(W_CALL_INDIRECT); o.u(T_MEM); o.u(0); }
++	// nds_timer = base + min(start + this block's starting cycles, the other CPU's time): what NDSSystem.cpp's loop
++	// leaves for a block, for I/O that reads it (timers). Only before helper and handler calls; the loop sets it again
++	// when the region returns.
++	void update_timer()
++	{
++		if (!inRegion || analyze) return;
++		JitContext *ctx = &jitContext[proc];
++		load((u32)(uintptr_t)&ctx->start); get(L_BSTART); if (proc) { k(1); op(W_SHL); } op(W_ADD); set(L_TT);
++		k(0);
++		get(L_TT); load((u32)(uintptr_t)&ctx->other); get(L_TT); load((u32)(uintptr_t)&ctx->other); op(0x48 /* lt_s */); op(0x1B /* select */);
++		op(0xAC /* i64.extend_i32_s */);
++		k(0); o.b(0x29 /* i64.load */); o.u(3); o.u((u32)(uintptr_t)&ctx->timerBase);
++		op(0x7C /* i64.add */);
++		o.b(0x37 /* i64.store */); o.u(3); o.u((u32)(uintptr_t)&nds_timer);
++	}
++	// every flag (in `want`) into its local, from L_PSR where it isn't: how a region's blocks start
++	void localize(u32 want = FALL)
++	{
++		u32 m = want & ~inLocal;
++		if (m & FN) { get(L_PSR); set(L_FN); }
++		if (m & FZ) { get(L_PSR); k(30); op(W_SHRU); k(1); op(W_AND); op(W_EQZ); set(L_FZ); }
++		if (m & FC) { get(L_PSR); k(29); op(W_SHRU); k(1); op(W_AND); set(L_FC); }
++		if (m & FV) { get(L_PSR); k(28); op(W_SHRU); k(1); op(W_AND); set(L_FV); }
++		inLocal |= want;
++	}
++	void load_into(int h, int rd) { mem(h, rd, true); }   // the address on the stack
++	void store_from(int h, int rd) { mem(h, rd, false); } // the address on the stack
++	// A load into rd or a store of rd at the address on the stack; leaves the cycles. Main RAM and the ARM9's DTCM
++	// inline, as the MMU's own fast paths (MMU.h _MMU_read32 etc.: DTCM first, then main RAM, a write clearing the
++	// JIT's blocks there), with the cycles the helper would return there; anything else through the helper.
++	void mem(int h, int rd, bool isLoad)
++	{
++		if (!isLoad) stores = true;
++		if (!inlineMem || analyze)
++		{
++			if (isLoad) { k((u32)(uintptr_t)&loadScratch); call_mem(h); load((u32)(uintptr_t)&loadScratch); to_reg(rd); }
++			else { reg(rd); call_mem(h); }
++			return;
++		}
++		set(L_ADDR);
++		int bytes = h <= H_LD32N || h == H_ST32 ? 4 : h <= H_LDS16 || h == H_ST16 ? 2 : 1;
++		u32 mainMask = bytes == 4 ? _MMU_MAIN_MEM_MASK32 : bytes == 2 ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK;
++		u32 dtcmMask = bytes == 4 ? 0x3FFC : bytes == 2 ? 0x3FFE : 0x3FFF;
++		if (proc == 0)
++		{
++			get(L_ADDR); k(~0x3FFF); op(W_AND); load((u32)(uintptr_t)&MMU.DTCMRegion); op(W_EQ);
++			o.b(W_IF); o.b(W_I32);
++			access(h, rd, isLoad, (u32)(uintptr_t)MMU.ARM9_DTCM, dtcmMask, false);
++			k(mem_cycles(proc, h, MMU.DTCMRegion));
++			op(W_ELSE);
++		}
++		get(L_ADDR); k(0x0F000000); op(W_AND); k(0x02000000); op(W_EQ);
++		o.b(W_IF); o.b(W_I32);
++		access(h, rd, isLoad, (u32)(uintptr_t)MMU.MAIN_MEM, mainMask, true);
++		k(mem_cycles(proc, h, 0x02000000));
++		op(W_ELSE);
++		get(L_ADDR);
++		if (isLoad) { k((u32)(uintptr_t)&loadScratch); call_mem(h); load((u32)(uintptr_t)&loadScratch); to_reg(rd); }
++		else { reg(rd); call_mem(h); }
++		op(W_END);
++		if (proc == 0) op(W_END);
++	}
++	void access(int h, int rd, bool isLoad, u32 base, u32 mask, bool mainRam)
++	{
++		if (isLoad)
++		{
++			get(L_ADDR); k(mask); op(W_AND);
++			switch (h)
++			{
++				case H_LD32: case H_LD32T: case H_LD32PC: case H_LD32N: o.b(W_LOAD); o.u(2); break;
++				case H_LD16: o.b(W_LOAD16U); o.u(1); break;
++				case H_LDS16: o.b(W_LOAD16S); o.u(1); break;
++				case H_LD8: o.b(W_LOAD8U); o.u(0); break;
++				default: o.b(W_LOAD8S); o.u(0); break;
++			}
++			o.u(base);
++			if (h == H_LD32 || h == H_LD32T || h == H_LD32PC) { get(L_ADDR); k(3); op(W_AND); k(3); op(W_SHL); op(W_ROTR); } // ROR(v, 8 * (a & 3))
++			to_reg(rd);
++			return;
++		}
++		if (mainRam) // JIT_COMPILED_FUNC_KNOWNBANK(addr, MAIN_MEM, mask, 0 (and 1)) = 0
++		{
++			u32 table = (u32)(uintptr_t)JIT.MAIN_MEM;
++			get(L_ADDR); k(h == H_ST32 ? _MMU_MAIN_MEM_MASK32 : _MMU_MAIN_MEM_MASK16); op(W_AND); k(1); op(W_SHL); set(L_T);
++			get(L_T); k(0); store(table);
++			if (h == H_ST32) { get(L_T); k(0); store(table + 4); }
++		}
++		get(L_ADDR); k(mask); op(W_AND); reg(rd);
++		if (h == H_ST32) { o.b(W_STORE); o.u(2); }
++		else if (h == H_ST16) { o.b(W_STORE16); o.u(1); }
++		else { o.b(W_STORE8); o.u(0); }
++		o.u(base);
++	}
++	void call_handler(u32 opcode, OpFunc fn)
++	{
++		flush();
++		update_timer();
++		const_to(ADR(), adr);
++		const_to(NEXT(), adr + size());
++		const_to(R(15), pc());
++		if (countHandlers && !analyze)
++		{
++			u32 at = (u32)(uintptr_t)&handlerCounts[proc][thumb ? 4096 + (opcode >> 6) : INSTRUCTION_INDEX(opcode)];
++			k(0); load(at); k(1); op(W_ADD); store(at);
++		}
++		k(opcode); k(FN_INDEX(fn)); o.b(W_CALL_INDIRECT); o.u(T_OP); o.u(0);
++		reload();
++	}
++};
++
++// A load or store of several registers (PUSH, POP, LDMIA/STMIA, ARM LDMIA!/STMDB!): `list`'s registers at
++// ascending addresses from `lo` (on the stack), then the base written back if `writeback` (to lo + 4n, or to lo if
++// `down`). Inline when the whole range is in DTCM or main RAM, with the cycles the handler would count there
++// (MMU_aluMemCycles(alu, n * one access)); else the interpreter's handler. A loaded PC goes to L_PC (and on the
++// ARM9 sets Thumb from bit 0, as the handlers do; the ARM7 masks it with pcMask).
++static void gen_transfer(Gen &g, u32 opcode, OpFunc fallback, int base, u32 list, bool load, int wbAdd, bool writeback, u32 alu, u32 pcMask)
++{
++	if (!load) g.stores = true;
++	const u32 n = __builtin_popcount(list);
++	g.set(L_ADDR);
++	const u32 inBefore = g.inLocal; // the handler's path flushes the flags to CPSR: it puts them back as they were
++	const u16 dirtyBefore = g.dirty;
++	const bool psrBefore = g.psrDirty;
++	u16 dirtyFast = 0;
++	bool psrFast = false;
++	auto transfer = [&](u32 mem, u32 mask, bool mainRam) {
++		u32 k = 0;
++		for (int r = 0; r < 16; r++)
++		{
++			if (!(list & (1 << r))) continue;
++			if (mainRam && !load)
++			{
++				g.get(L_ADDR); if (k) { g.k(4 * k); g.op(W_ADD); } g.k(_MMU_MAIN_MEM_MASK32); g.op(W_AND); g.k(1); g.op(W_SHL); g.set(L_T);
++				g.get(L_T); g.k(0); g.store((u32)(uintptr_t)JIT.MAIN_MEM);
++				g.get(L_T); g.k(0); g.store((u32)(uintptr_t)JIT.MAIN_MEM + 4);
++			}
++			g.get(L_ADDR); if (k) { g.k(4 * k); g.op(W_ADD); } g.k(mask); g.op(W_AND);
++			if (load)
++			{
++				g.o.b(W_LOAD); g.o.u(2); g.o.u(mem);
++				if (r == 15)
++				{
++					g.set(L_T);
++					if (g.proc == 0) // Thumb from bit 0
++					{
++						g.get(L_PSR); g.k(~0x20); g.op(W_AND); g.get(L_T); g.k(1); g.op(W_AND); g.k(5); g.op(W_SHL); g.op(W_OR); g.set(L_PSR);
++						g.psrDirty = true;
++					}
++					g.get(L_T); g.k(pcMask); g.op(W_AND); g.set(L_PC);
++				}
++				else g.set_reg(r);
++			}
++			else { g.reg(r); g.o.b(W_STORE); g.o.u(2); g.o.u(mem); }
++			k++;
++		}
++		if (writeback) { g.get(L_ADDR); if (wbAdd) { g.k(wbAdd); g.op(W_ADD); } g.set_reg(base); }
++	};
++	const u32 dir = load ? 0 : 1;
++	auto cycles = [&](u32 adr) -> u32 {
++		u32 one = g.proc ? (load ? MMU_memAccessCycles<1, 32, MMU_AD_READ>(adr) : MMU_memAccessCycles<1, 32, MMU_AD_WRITE>(adr))
++		                 : (load ? MMU_memAccessCycles<0, 32, MMU_AD_READ>(adr) : MMU_memAccessCycles<0, 32, MMU_AD_WRITE>(adr));
++		return g.proc ? MMU_aluMemCycles<1>(alu, n * one) : MMU_aluMemCycles<0>(alu, n * one);
++	};
++	(void)dir;
++	if (g.proc == 0)
++	{
++		// both ends in DTCM
++		g.get(L_ADDR); g.k(~0x3FFF); g.op(W_AND); g.load((u32)(uintptr_t)&MMU.DTCMRegion); g.op(W_EQ);
++		g.get(L_ADDR); g.k(4 * n - 4); g.op(W_ADD); g.k(~0x3FFF); g.op(W_AND); g.load((u32)(uintptr_t)&MMU.DTCMRegion); g.op(W_EQ);
++		g.op(W_AND);
++		g.o.b(W_IF); g.o.b(W_I32);
++		transfer((u32)(uintptr_t)MMU.ARM9_DTCM, 0x3FFC, false);
++		g.k(cycles(MMU.DTCMRegion));
++		g.op(W_ELSE);
++	}
++	// both ends in main RAM, and (for the ARM9) neither in DTCM, which a range this short can't then straddle
++	g.get(L_ADDR); g.k(0x0F000000); g.op(W_AND); g.k(0x02000000); g.op(W_EQ);
++	g.get(L_ADDR); g.k(4 * n - 4); g.op(W_ADD); g.k(0x0F000000); g.op(W_AND); g.k(0x02000000); g.op(W_EQ); g.op(W_AND);
++	if (g.proc == 0)
++	{
++		g.get(L_ADDR); g.k(4 * n - 4); g.op(W_ADD); g.k(~0x3FFF); g.op(W_AND); g.load((u32)(uintptr_t)&MMU.DTCMRegion); g.op(W_NE); g.op(W_AND);
++	}
++	g.o.b(W_IF); g.o.b(W_I32);
++	transfer((u32)(uintptr_t)MMU.MAIN_MEM, _MMU_MAIN_MEM_MASK32, true);
++	g.k(cycles(0x02000000));
++	dirtyFast = g.dirty;
++	psrFast = g.psrDirty;
++	g.op(W_ELSE);
++	g.call_handler(opcode, fallback);
++	if (list & (1 << 15) && load) { g.load(g.NEXT()); g.set(L_PC); }
++	g.localize(inBefore);
++	g.op(W_END);
++	if (g.proc == 0) g.op(W_END);
++	g.inLocal = inBefore;
++	g.dirty |= dirtyBefore | dirtyFast;
++	g.psrDirty = g.psrDirty || psrBefore || psrFast;
++}
++
++// L_B = L_A shifted by L_T's low byte (a shift by register: arm_instructions.cpp's *_REG and S_*_REG macros), its
++// carry into L_C if `carry` (unchanged when the amount is 0). `type`: LSL, LSR, ASR, ROR.
++static void shift_by_reg(Gen &g, u32 type, bool carry)
++{
++	const u8 SELECT = 0x1B;
++	g.get(L_T); g.k(0xFF); g.op(W_AND); g.set(L_T);
++	switch (type)
++	{
++		case 0: g.get(L_A); g.get(L_T); g.op(W_SHL); g.k(0); g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT); break;
++		case 1: g.get(L_A); g.get(L_T); g.op(W_SHRU); g.k(0); g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT); break;
++		case 2: g.get(L_A); g.get(L_T); g.k(31); g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT); g.op(W_SHRS); break;
++		case 3: g.get(L_A); g.get(L_T); g.op(W_ROTR); break; // rotr takes the amount mod 32, as the macro's & 0x1F
++	}
++	g.set(L_B);
++	if (!carry) return;
++	// the carry for amounts 1..: per type; then the current C for 0
++	switch (type)
++	{
++		case 0: // s < 32: bit 32 - s; s == 32: bit 0; else 0
++			g.get(L_A); g.k(32); g.get(L_T); g.op(W_SUB); g.op(W_SHRU); g.k(1); g.op(W_AND);
++			g.get(L_A); g.k(1); g.op(W_AND); g.k(0); g.get(L_T); g.k(32); g.op(W_EQ); g.op(SELECT);
++			g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT);
++			break;
++		case 1: // s < 32: bit s - 1; s == 32: bit 31; else 0
++			g.get(L_A); g.get(L_T); g.k(1); g.op(W_SUB); g.op(W_SHRU); g.k(1); g.op(W_AND);
++			g.get(L_A); g.k(31); g.op(W_SHRU); g.k(0); g.get(L_T); g.k(32); g.op(W_EQ); g.op(SELECT);
++			g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT);
++			break;
++		case 2: // s < 32: bit s - 1; else bit 31
++			g.get(L_A); g.get(L_T); g.k(1); g.op(W_SUB); g.op(W_SHRU); g.k(1); g.op(W_AND);
++			g.get(L_A); g.k(31); g.op(W_SHRU);
++			g.get(L_T); g.k(32); g.op(W_LTU); g.op(SELECT);
++			break;
++		case 3: // (s & 31) == 0: bit 31; else bit (s & 31) - 1
++			g.get(L_A); g.k(31); g.op(W_SHRU);
++			g.get(L_A); g.get(L_T); g.k(31); g.op(W_AND); g.k(1); g.op(W_SUB); g.op(W_SHRU); g.k(1); g.op(W_AND);
++			g.get(L_T); g.k(31); g.op(W_AND); g.op(W_EQZ); g.op(SELECT);
++			break;
++	}
++	g.set(L_C);
++	g.get_flag(FC); g.get(L_C); g.get(L_T); g.op(W_EQZ); g.op(SELECT); g.set(L_C); // amount 0: C as it was
++}
++
++// MUL_Mxx_END: base + 1..4 by how many of the multiplier's (L_T's) upper bytes are all 0s or all 1s
++static void mul_cycles(Gen &g, u32 base)
++{
++	const u8 SELECT = 0x1B;
++	g.k(base + 1); g.k(base + 2); g.k(base + 3); g.k(base + 4);
++	g.get(L_T); g.k(24); g.op(W_SHRU); g.set(L_R);
++	g.get(L_R); g.op(W_EQZ); g.get(L_R); g.k(0xFF); g.op(W_EQ); g.op(W_OR); g.op(SELECT);
++	g.get(L_T); g.k(16); g.op(W_SHRU); g.set(L_R);
++	g.get(L_R); g.op(W_EQZ); g.get(L_R); g.k(0xFFFF); g.op(W_EQ); g.op(W_OR); g.op(SELECT);
++	g.get(L_T); g.k(8); g.op(W_SHRU); g.set(L_R);
++	g.get(L_R); g.op(W_EQZ); g.get(L_R); g.k(0xFFFFFF); g.op(W_EQ); g.op(W_OR); g.op(SELECT);
++}
++
++// L_R = L_A + L_B + C (ADC), with its C and V
++static void adc_ab(Gen &g, u32 f)
++{
++	const u8 SELECT = 0x1B;
++	g.carry_to_c();
++	g.get(L_A); g.get(L_B); g.op(W_ADD); g.get(L_C); g.op(W_ADD); g.set(L_R);
++	if ((f & FC) && g.need(FC)) { g.get(L_R); g.get(L_A); g.op(0x4D /* le_u */); g.get(L_R); g.get(L_A); g.op(W_LTU); g.get(L_C); g.op(SELECT); g.set(L_V); }
++	if ((f & FV) && g.need(FV)) { g.get(L_A); g.get(L_B); g.op(W_XOR); g.k(-1); g.op(W_XOR); g.get(L_A); g.get(L_R); g.op(W_XOR); g.op(W_AND); g.k(31); g.op(W_SHRU); g.set(L_A); }
++	// (C went to L_V and V to L_A, so neither input is overwritten before it's read)
++	if ((f & FC) && g.need(FC)) { g.get(L_V); g.set(L_C); }
++	if ((f & FV) && g.need(FV)) { g.get(L_A); g.set(L_V); }
++}
++
++// L_R = L_A - L_B - !C (SBC), with its C (no borrow) and V
++static void sbc_ab(Gen &g, u32 f)
++{
++	const u8 SELECT = 0x1B;
++	g.carry_to_c();
++	g.get(L_A); g.get(L_B); g.op(W_SUB); g.k(1); g.get(L_C); g.op(W_SUB); g.op(W_SUB); g.set(L_R);
++	if ((f & FC) && g.need(FC)) { g.get(L_A); g.get(L_B); g.op(W_GEU); g.get(L_A); g.get(L_B); g.op(0x4B /* gt_u */); g.get(L_C); g.op(SELECT); g.set(L_V); }
++	if ((f & FV) && g.need(FV)) { g.get(L_A); g.get(L_B); g.op(W_XOR); g.get(L_A); g.get(L_R); g.op(W_XOR); g.op(W_AND); g.k(31); g.op(W_SHRU); g.set(L_A); }
++	if ((f & FC) && g.need(FC)) { g.get(L_V); g.set(L_C); }
++	if ((f & FV) && g.need(FV)) { g.get(L_A); g.set(L_V); }
++}
++
++// Native code for one Thumb instruction. False if it's left to the handler. Leaves the cycles the handler returns
++// on the stack if `cycles`; memory instructions always do (*variable).
++static bool gen_thumb(Gen &g, u32 i, bool cycles, bool *variable, bool *branch)
++{
++	*variable = *branch = false;
++	const u32 rd = i & 7, rs = (i >> 3) & 7;
++	switch (i >> 11)
++	{
++		case 0x00: case 0x01: case 0x02: // LSL, LSR, ASR #imm
++		{
++			u32 sh = (i >> 11) & 3, v = (i >> 6) & 31;
++			g.reg(rs); g.set(L_A);
++			if (sh == 0 && v == 0) { g.get(L_A); g.set(L_R); g.reg_from(rd, L_R); g.set_flags(FN | FZ); break; }
++			bool c = g.need(FC);
++			if (sh == 0) { if (c) { g.get(L_A); g.k(32 - v); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); } g.get(L_A); g.k(v); g.op(W_SHL); g.set(L_R); }
++			else if (v == 0) { if (c) { g.get(L_A); g.k(31); g.op(W_SHRU); g.set(L_C); } if (sh == 1) g.k(0); else { g.get(L_A); g.k(31); g.op(W_SHRS); } g.set(L_R); }
++			else { if (c) { g.get(L_A); g.k(v - 1); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); } g.get(L_A); g.k(v); g.op(sh == 1 ? W_SHRU : W_SHRS); g.set(L_R); }
++			g.reg_from(rd, L_R); g.set_flags(FN | FZ | FC);
++			break;
++		}
++		case 0x03: // ADD/SUB Rd, Rs, Rn/#imm3
++		{
++			u32 n = (i >> 6) & 7;
++			g.reg(rs); g.set(L_A);
++			if (i & (1 << 10)) g.k(n); else g.reg(n);
++			g.set(L_B);
++			if (i & (1 << 9)) g.sub_ab(FALL); else g.add_ab(FALL);
++			g.reg_from(rd, L_R); g.set_flags(FALL);
++			break;
++		}
++		case 0x04: case 0x05: case 0x06: case 0x07: // MOV/CMP/ADD/SUB Rd, #imm8
++		{
++			u32 r = (i >> 8) & 7, op = (i >> 11) & 3, imm = i & 0xFF;
++			if (op == 0) { g.k(imm); g.set(L_R); g.reg_from(r, L_R); g.set_flags(FN | FZ); break; }
++			g.reg(r); g.set(L_A); g.k(imm); g.set(L_B);
++			if (op == 2) g.add_ab(FALL); else g.sub_ab(FALL);
++			if (op != 1) g.reg_from(r, L_R);
++			g.set_flags(FALL);
++			break;
++		}
++		case 0x08:
++			if ((i & 0xFC00) == 0x4000) // ALU
++			{
++				u32 op = (i >> 6) & 0xF;
++				switch (op)
++				{
++					case 0x0: case 0x1: case 0x8: case 0xC: case 0xE: // AND, EOR, TST, ORR, BIC
++						g.reg(rd); g.reg(rs);
++						if (op == 0xE) { g.k(-1); g.op(W_XOR); }
++						g.op(op == 0x1 ? W_XOR : op == 0xC ? W_OR : W_AND);
++						g.set(L_R);
++						if (op != 0x8) g.reg_from(rd, L_R);
++						g.set_flags(FN | FZ);
++						break;
++					case 0xF: g.reg(rs); g.k(-1); g.op(W_XOR); g.set(L_R); g.reg_from(rd, L_R); g.set_flags(FN | FZ); break; // MVN
++					case 0x9: g.k(0); g.set(L_A); g.reg(rs); g.set(L_B); g.sub_ab(FALL); g.reg_from(rd, L_R); g.set_flags(FALL); break; // NEG
++					case 0xA: g.reg(rd); g.set(L_A); g.reg(rs); g.set(L_B); g.sub_ab(FALL); g.set_flags(FALL); break; // CMP
++					case 0xB: g.reg(rd); g.set(L_A); g.reg(rs); g.set(L_B); g.add_ab(FALL); g.set_flags(FALL); break; // CMN
++					case 0x2: case 0x3: case 0x4: case 0x7: // LSL, LSR, ASR, ROR Rd, Rs: cycles 2
++						g.reg(rd); g.set(L_A); g.reg(rs); g.set(L_T);
++						shift_by_reg(g, op == 2 ? 0 : op == 3 ? 1 : op == 4 ? 2 : 3, g.need(FC));
++						g.get(L_B); g.set(L_R); g.reg_from(rd, L_R); g.set_flags(FN | FZ | FC);
++						if (cycles) g.k(2);
++						return true;
++					case 0x5: g.reg(rd); g.set(L_A); g.reg(rs); g.set(L_B); adc_ab(g, FALL); g.reg_from(rd, L_R); g.set_flags(FALL); break; // ADC
++					case 0x6: g.reg(rd); g.set(L_A); g.reg(rs); g.set(L_B); sbc_ab(g, FALL); g.reg_from(rd, L_R); g.set_flags(FALL); break; // SBC
++					case 0xD: // MUL: the ARM9 times it by the multiplier, the ARM7 at 4
++						g.reg(rs); g.set(L_T); g.reg(rd); g.get(L_T); g.op(0x6C); g.set(L_R); g.reg_from(rd, L_R); g.set_flags(FN | FZ);
++						if (cycles) { if (g.proc) g.k(4); else mul_cycles(g, 1); }
++						return true;
++					default: return false;
++				}
++				break;
++			}
++			{ // hi registers: ADD, CMP, MOV (BX/BLX and anything with the PC: the handler)
++				u32 op = (i >> 8) & 3, d = (i & 7) | ((i >> 4) & 8), m = (i >> 3) & 0xF;
++				if (op == 3) // BX, BLX
++				{
++					*branch = true;
++					g.reg(m);
++					if (i & 0x80) { g.k((g.adr + 2) | 1); g.set_reg(14); }
++					g.branch_exchange(i & 0x80);
++					if (cycles) g.k(i & 0x80 ? 4 : 3);
++					return true;
++				}
++				if (d == 15 || m == 15) return false;
++				if (op == 1) { g.reg(d); g.set(L_A); g.reg(m); g.set(L_B); g.sub_ab(FALL); g.set_flags(FALL); break; }
++				if (op == 0) { g.reg(d); g.reg(m); g.op(W_ADD); } else g.reg(m);
++				g.set_reg(d);
++				break;
++			}
++		case 0x09: // LDR Rd, [PC, #imm8*4]
++			g.k(((g.adr + 4) & ~3u) + ((i & 0xFF) << 2)); g.load_into(H_LD32N, (i >> 8) & 7);
++			*variable = true;
++			return true;
++		case 0x0A: case 0x0B: // load/store [Rb, Ro]
++		{
++			static const int h[8] = { H_ST32, H_ST16, H_ST8, H_LDS8, H_LD32T, H_LD16, H_LD8, H_LDS16 };
++			u32 op = (i >> 9) & 7, ro = (i >> 6) & 7;
++			g.reg(rs); g.reg(ro); g.op(W_ADD);
++			if (op < 3) g.store_from(h[op], rd); else g.load_into(h[op], rd);
++			*variable = true;
++			return true;
++		}
++		case 0x0C: case 0x0D: case 0x0E: case 0x0F: // load/store [Rb, #imm5]
++		{
++			bool byte = i & (1 << 12), load = i & (1 << 11);
++			u32 off = ((i >> 6) & 31) << (byte ? 0 : 2);
++			g.reg(rs); if (off) { g.k(off); g.op(W_ADD); }
++			if (load) g.load_into(byte ? H_LD8 : H_LD32T, rd); else g.store_from(byte ? H_ST8 : H_ST32, rd);
++			*variable = true;
++			return true;
++		}
++		case 0x10: case 0x11: // STRH/LDRH [Rb, #imm5*2]
++		{
++			u32 off = ((i >> 6) & 31) << 1;
++			g.reg(rs); if (off) { g.k(off); g.op(W_ADD); }
++			if (i & (1 << 11)) g.load_into(H_LD16, rd); else g.store_from(H_ST16, rd);
++			*variable = true;
++			return true;
++		}
++		case 0x12: case 0x13: // STR/LDR Rd, [SP, #imm8*4]
++		{
++			u32 r = (i >> 8) & 7, off = (i & 0xFF) << 2;
++			g.reg(13); if (off) { g.k(off); g.op(W_ADD); }
++			if (i & (1 << 11)) g.load_into(H_LD32N, r); else g.store_from(H_ST32, r);
++			*variable = true;
++			return true;
++		}
++		case 0x14: // ADD Rd, PC, #imm8*4
++			g.k(((g.adr + 4) & ~3u) + ((i & 0xFF) << 2)); g.set_reg((i >> 8) & 7);
++			break;
++		case 0x15: // ADD Rd, SP, #imm8*4
++			g.reg(13); g.k((i & 0xFF) << 2); g.op(W_ADD); g.set_reg((i >> 8) & 7);
++			break;
++		case 0x16:
++			if ((i & 0xFE00) == 0xB400) // PUSH {rlist, LR?}
++			{
++				u32 list = (i & 0xFF) | (i & 0x100 ? 1 << 14 : 0);
++				g.reg(13); g.k(4 * __builtin_popcount(list)); g.op(W_SUB);
++				gen_transfer(g, i, thumb_instructions_set[g.proc][i >> 6], 13, list, false, 0, true, i & 0x100 ? 4 : 3, 0);
++				*variable = true;
++				return true;
++			}
++			if ((i & 0xFF00) != 0xB000) return false;
++			g.reg(13); g.k((i & 0x7F) << 2); g.op(i & 0x80 ? W_SUB : W_ADD); g.set_reg(13);
++			break;
++		case 0x17:
++			if ((i & 0xFE00) == 0xBC00) // POP {rlist, PC?}
++			{
++				u32 list = (i & 0xFF) | (i & 0x100 ? 1 << 15 : 0);
++				g.reg(13);
++				gen_transfer(g, i, thumb_instructions_set[g.proc][i >> 6], 13, list, true, 4 * __builtin_popcount(list), true, i & 0x100 ? 5 : 2, 0xFFFFFFFE);
++				*variable = true;
++				*branch = (i & 0x100) != 0;
++				return true;
++			}
++			return false;
++		case 0x18: case 0x19: // STMIA/LDMIA Rb!, {rlist}
++		{
++			u32 list = i & 0xFF, rb = (i >> 8) & 7;
++			if (!list) return false;
++			bool load = i & (1 << 11);
++			g.reg(rb);
++			gen_transfer(g, i, thumb_instructions_set[g.proc][i >> 6], rb, list, load, 4 * __builtin_popcount(list), !load || !(list & (1 << rb)), load ? 3 : 2, 0);
++			*variable = true;
++			return true;
++		}
++		case 0x1A: case 0x1B: // B<cond>
++		{
++			u32 cond = (i >> 8) & 0xF;
++			if (cond >= 14) return false; // undefined, SWI
++			*branch = true;
++			g.cond_expr(cond);
++			g.o.b(W_IF); g.o.b(cycles ? W_I32 : W_VOID);
++			g.k(g.adr + 4 + ((s32)(s8)(i & 0xFF) << 1)); g.set(L_PC); if (cycles) g.k(3);
++			g.op(W_ELSE);
++			g.k(g.adr + 2); g.set(L_PC); if (cycles) g.k(1);
++			g.op(W_END);
++			return true;
++		}
++		case 0x1C: // B
++			*branch = true;
++			g.k(g.adr + 4 + ((((s32)i << 21) >> 21) << 1)); g.set(L_PC);
++			if (cycles) g.k(1);
++			return true;
++		case 0x1E: // BL, first half: LR = PC + (offset << 12)
++			g.k(g.adr + 4 + ((((s32)i << 21) >> 21) << 12)); g.set_reg(14);
++			if (cycles) g.k(1);
++			return true;
++		case 0x1F: // BL, second half
++			*branch = true;
++			g.reg(14); g.k((i & 0x7FF) << 1); g.op(W_ADD); g.set(L_PC);
++			g.k((g.adr + 2) | 1); g.set_reg(14);
++			if (cycles) g.k(4);
++			return true;
++		default:
++			return false;
++	}
++	if (cycles) g.k(1);
++	return true;
++}
++
++// The shifter operand of an ARM data processing (or LDR/STR) instruction into L_B, its carry into L_C if `carry`.
++// False for forms left to the handler (shift by register).
++static bool arm_operand(Gen &g, u32 i, bool imm, bool carry)
++{
++	if (imm)
++	{
++		u32 rot = (i >> 7) & 0x1E, v = ROR(i & 0xFF, rot);
++		g.k(v); g.set(L_B);
++		if (carry) { if (rot) { g.k(v >> 31); g.set(L_C); } else g.carry_to_c(); }
++		return true;
++	}
++	if (i & 0x10) return false;
++	u32 rm = i & 0xF, sh = (i >> 5) & 3, v = (i >> 7) & 31;
++	g.reg(rm); g.set(L_A);
++	switch (sh)
++	{
++		case 0: // LSL
++			g.get(L_A); if (v) { g.k(v); g.op(W_SHL); } g.set(L_B);
++			if (carry) { if (v) { g.get(L_A); g.k(32 - v); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); } else g.carry_to_c(); }
++			break;
++		case 1: // LSR (#0 means #32)
++			if (v) { g.get(L_A); g.k(v); g.op(W_SHRU); } else g.k(0);
++			g.set(L_B);
++			if (carry) { g.get(L_A); g.k(v ? v - 1 : 31); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); }
++			break;
++		case 2: // ASR (#0 means #32)
++			g.get(L_A); g.k(v ? v : 31); g.op(W_SHRS); g.set(L_B);
++			if (carry) { g.get(L_A); g.k(v ? v - 1 : 31); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); }
++			break;
++		case 3: // ROR (#0 means RRX)
++			if (v) { g.get(L_A); g.k(v); g.op(W_ROTR); g.set(L_B); }
++			else { g.get_flag(FC); g.k(31); g.op(W_SHL); g.get(L_A); g.k(1); g.op(W_SHRU); g.op(W_OR); g.set(L_B); }
++			if (carry) { g.get(L_A); g.k(v ? v - 1 : 0); g.op(W_SHRU); g.k(1); g.op(W_AND); g.set(L_C); }
++			break;
++	}
++	return true;
++}
++
++// Native code for one ARM instruction, its condition aside (as gen_thumb).
++static bool gen_arm(Gen &g, u32 i, bool cycles, bool *variable, bool *branch)
++{
++	*variable = *branch = false;
++	const u32 rn = (i >> 16) & 0xF, rd = (i >> 12) & 0xF;
++	if (CONDITION(i) == 0xF) return false;
++	if ((i & 0x0E000000) == 0x0A000000) // B, BL
++	{
++		*branch = true;
++		if (i & (1 << 24)) { g.k(g.adr + 4); g.set_reg(14); }
++		g.k(g.adr + 8 + ((((s32)i << 8) >> 8) << 2)); g.set(L_PC);
++		if (cycles) g.k(3);
++		return true;
++	}
++	if ((i & 0x0FC000F0) == 0x00000090) // MUL, MLA (MUL_Mxx_END's cycles)
++	{
++		bool acc = i & (1 << 21), s = i & (1 << 20);
++		u32 d = (i >> 16) & 0xF, a = (i >> 12) & 0xF, rs = (i >> 8) & 0xF, rm = i & 0xF;
++		if (d == 15 || rs == 15 || rm == 15 || (acc && a == 15)) return false;
++		g.reg(rs); g.set(L_T);
++		g.reg(rm); g.get(L_T); g.op(0x6C /* mul */);
++		if (acc) { g.reg(a); g.op(W_ADD); }
++		g.set(L_R); g.reg_from(d, L_R);
++		if (s) g.set_flags(FN | FZ);
++		if (cycles) mul_cycles(g, acc ? 2 : 1);
++		return true;
++	}
++	if ((i & 0x0FB00FF0) == 0x01000090) // SWP, SWPB
++	{
++		u32 d = rd, rm = i & 0xF;
++		if (rn == 15 || d == 15 || rm == 15) return false;
++		g.stores = true;
++		g.reg(rn); g.reg(rm); g.call_mem(i & (1 << 22) ? H_SWP8 : H_SWP32);
++		g.load((u32)(uintptr_t)&swapScratch); g.set_reg(d);
++		*variable = true;
++		return true;
++	}
++	if ((i & 0x0FFF0FF0) == 0x016F0F10) // CLZ
++	{
++		if (rd == 15 || (i & 0xF) == 15) return false;
++		g.reg(i & 0xF); g.op(0x67 /* clz */); g.set_reg(rd);
++		if (cycles) g.k(2);
++		return true;
++	}
++	if ((i & 0x0FFF0FFF) == 0x010F0000) // MRS Rd, CPSR
++	{
++		if (rd == 15) return false;
++		g.reads |= FALL;
++		g.materialize();
++		g.get(L_PSR); g.set_reg(rd);
++		if (cycles) g.k(1);
++		return true;
++	}
++	if ((i & 0x0FF0FFF0) == 0x0120F000 || (i & 0x0FF0F000) == 0x0320F000) // MSR CPSR, Rm / #imm
++	{
++		bool imm = i & (1 << 25);
++		if (!imm && (i & 0xF) == 15) return false;
++		const u32 fields = (i >> 16) & 0xF;
++		const u32 privMask = (fields & 1 ? 0xFF : 0) | (fields & 2 ? 0xFF00 : 0) | (fields & 4 ? 0xFF0000 : 0) | (fields & 8 ? 0xFF000000 : 0);
++		const u32 userMask = fields & 8 ? 0xFF000000 : 0;
++		if (imm) g.k(ROR(i & 0xFF, (i >> 7) & 0x1E)); else g.reg(i & 0xF);
++		g.set(L_B);
++		g.reads |= FALL;
++		if (fields & 8) g.writes |= FALL;
++		g.events = true;
++		g.materialize();
++		const u16 dirtyBefore = g.dirty;
++		auto write = [&]() { // OP_MSR_CPSR_: CPSR = (CPSR & ~mask) | (operand & mask), the mask by mode; then a reschedule
++			g.k(userMask); g.k(privMask); g.get(L_PSR); g.k(0x1F); g.op(W_AND); g.k(0x10 /* USR */); g.op(W_EQ); g.op(0x1B); g.set(L_A);
++			g.get(L_PSR); g.get(L_A); g.k(-1); g.op(W_XOR); g.op(W_AND); g.get(L_B); g.get(L_A); g.op(W_AND); g.op(W_OR); g.set(L_PSR);
++			g.psrDirty = true;
++			g.k(0); g.k(1); g.o.b(W_STORE8); g.o.u(0); g.o.u((u32)(uintptr_t)jit_reschedule_flag());
++		};
++		if (!(fields & 1)) write(); // the mode can't change
++		else
++		{
++			// a new mode swaps banked registers: the handler; the same one (or USR, which can't change it): inline
++			g.get(L_PSR); g.k(0x1F); g.op(W_AND); g.set(L_A);
++			g.get(L_A); g.k(0x10); g.op(W_EQ); g.get(L_B); g.k(0x1F); g.op(W_AND); g.get(L_A); g.op(W_EQ); g.op(W_OR);
++			g.o.b(W_IF); g.o.b(W_VOID);
++			write();
++			const u16 dirtyFast = g.dirty;
++			g.op(W_ELSE);
++			g.call_handler(i, arm_instructions_set[g.proc][INSTRUCTION_INDEX(i)]);
++			g.op(W_DROP);
++			g.op(W_END);
++			g.dirty |= dirtyBefore | dirtyFast;
++			g.psrDirty = true;
++		}
++		if (cycles) g.k(1);
++		return true;
++	}
++	if ((i & 0x0FFFFFD0) == 0x012FFF10) // BX, BLX Rm
++	{
++		*branch = true;
++		g.reg(i & 0xF);
++		if (i & 0x20) { g.k(g.adr + 4); g.set_reg(14); }
++		g.branch_exchange();
++		if (cycles) g.k(3);
++		return true;
++	}
++	if ((i & 0x0E000090) == 0x00000090 && (i & 0x60)) // LDRH, STRH, LDRSB, LDRSH
++	{
++		bool pre = i & (1 << 24), up = i & (1 << 23), immf = i & (1 << 22), wb = i & (1 << 21), load = i & (1 << 20);
++		u32 sh = (i >> 5) & 3;
++		if (!load && sh != 1) return false; // LDRD, STRD
++		if (rd == 15 || (!pre && wb)) return false;
++		bool writeback = !pre || wb;
++		if (writeback && (rn == rd || rn == 15)) return false;
++		if (!immf && (i & 0xF) == 15) return false;
++		if (immf) g.k(((i >> 4) & 0xF0) | (i & 0xF)); else g.reg(i & 0xF);
++		g.set(L_B);
++		g.reg(rn); g.set(L_A);
++		g.get(L_A); g.get(L_B); g.op(up ? W_ADD : W_SUB); g.set(L_R);
++		g.get(pre ? L_R : L_A);
++		if (load) g.load_into(sh == 1 ? H_LD16 : sh == 2 ? H_LDS8 : H_LDS16, rd); else g.store_from(H_ST16, rd);
++		if (writeback) g.reg_from(rn, L_R);
++		*variable = true;
++		return true;
++	}
++	if ((i & 0x0C000000) == 0) // data processing
++	{
++		bool imm = i & (1 << 25), s = i & (1 << 20);
++		u32 op = (i >> 21) & 0xF;
++		bool regShift = !imm && (i & 0x10);
++		if (regShift && (i & 0x80)) return false; // multiplies, halfword transfers (above)
++		if (regShift && ((i & 0xF) == 15 || ((i >> 8) & 0xF) == 15 || rn == 15)) return false; // the PC in a register shift: the handler's
++		if (op >= 8 && op <= 11 && !s) return false; // MRS, MSR, BX, CLZ... (above, or the handler)
++		if (rd == 15) return false; // writes the PC
++		bool logical = op <= 1 || op == 8 || op == 9 || op >= 12;
++		u32 f = !s ? 0 : logical ? FN | FZ | FC : FALL;
++		if (regShift) // the operand: Rm shifted by Rs
++		{
++			g.reg(i & 0xF); g.set(L_A); g.reg((i >> 8) & 0xF); g.set(L_T);
++			shift_by_reg(g, (i >> 5) & 3, s && logical && g.need(FC));
++		}
++		else if (!arm_operand(g, i, imm, s && logical && g.need(FC))) return false;
++		if (op != 13 && op != 15) { g.reg(rn); g.set(L_A); }
++		switch (op)
++		{
++			case 0: case 8: g.get(L_A); g.get(L_B); g.op(W_AND); g.set(L_R); break;
++			case 1: case 9: g.get(L_A); g.get(L_B); g.op(W_XOR); g.set(L_R); break;
++			case 12: g.get(L_A); g.get(L_B); g.op(W_OR); g.set(L_R); break;
++			case 14: g.get(L_A); g.get(L_B); g.k(-1); g.op(W_XOR); g.op(W_AND); g.set(L_R); break;
++			case 13: g.get(L_B); g.set(L_R); break;
++			case 15: g.get(L_B); g.k(-1); g.op(W_XOR); g.set(L_R); break;
++			case 2: case 10: g.sub_ab(f); break;
++			case 4: case 11: g.add_ab(f); break;
++			case 3: // RSB: L_B - L_A
++				g.get(L_A); g.get(L_B); g.set(L_A); g.set(L_B); g.sub_ab(f); break;
++			case 5: adc_ab(g, f); break;
++			case 6: sbc_ab(g, f); break;
++			case 7: // RSC: L_B - L_A - !C
++				g.get(L_A); g.get(L_B); g.set(L_A); g.set(L_B); sbc_ab(g, f); break;
++		}
++		if (op < 8 || op > 11) g.reg_from(rd, L_R);
++		if (s) g.set_flags(f);
++		if (cycles) g.k(regShift ? 2 : 1);
++		return true;
++	}
++	if ((i & 0x0C000000) == 0x04000000) // LDR, STR, LDRB, STRB
++	{
++		bool reg = i & (1 << 25), pre = i & (1 << 24), up = i & (1 << 23), byte = i & (1 << 22), wb = i & (1 << 21), load = i & (1 << 20);
++		if ((rd == 15 && (!load || byte)) || (reg && (i & 0x10))) return false; // STR PC, LDRB PC: the handler
++		if (!pre && wb) return false; // LDRT/STRT
++		bool writeback = !pre || wb;
++		if (writeback && (rn == rd || rn == 15)) return false;
++		if (reg && (i & 0xF) == 15) return false;
++		if (reg) { if (!arm_operand(g, i, false, false)) return false; } // the offset, into L_B
++		else { g.k(i & 0xFFF); g.set(L_B); }
++		g.reg(rn); g.set(L_A);
++		g.get(L_A); g.get(L_B); g.op(up ? W_ADD : W_SUB); g.set(L_R); // base +- offset
++		g.get(pre ? L_R : L_A);
++		if (load) g.load_into(byte ? H_LD8 : rd == 15 ? H_LD32PC : H_LD32, rd); else g.store_from(byte ? H_ST8 : H_ST32, rd);
++		if (writeback) g.reg_from(rn, L_R);
++		if (rd == 15) // OP_LDR: the ARM9 takes Thumb from bit 0; the ARM7 aligns to 4
++		{
++			*branch = true;
++			if (g.proc == 0)
++			{
++				g.get(L_PSR); g.k(~0x20); g.op(W_AND); g.get(L_T); g.k(1); g.op(W_AND); g.k(5); g.op(W_SHL); g.op(W_OR); g.set(L_PSR);
++				g.psrDirty = true;
++				g.get(L_T); g.k(~1); g.op(W_AND); g.set(L_PC);
++			}
++			else { g.get(L_T); g.k(~3); g.op(W_AND); g.set(L_PC); }
++		}
++		*variable = true;
++		return true;
++	}
++	if ((i & 0x0E000000) == 0x08000000) // LDM, STM (not the user bank forms)
++	{
++		bool pre = i & (1 << 24), up = i & (1 << 23), user = i & (1 << 22), wb = i & (1 << 21), load = i & (1 << 20);
++		u32 list = i & 0xFFFF;
++		if (user || rn == 15 || !list) return false;
++		if (load && wb && (list & (1 << rn))) return false; // the handlers' rules for a loaded base: left to them
++		s32 n = __builtin_popcount(list);
++		// the lowest address, from Rn; the written-back base, from it
++		s32 lo = up ? (pre ? 4 : 0) : (pre ? -4 * n : -4 * n + 4);
++		s32 wbAdd = (up ? 4 * n : -4 * n) - lo;
++		g.reg(rn); if (lo) { g.k(lo); g.op(W_ADD); }
++		u32 alu = !load ? 1 : (list & 0x8000) && up && (wb || pre) ? 4 : 2; // LDMIA_W, LDMIB(_W) with the PC: 4
++		gen_transfer(g, i, arm_instructions_set[g.proc][INSTRUCTION_INDEX(i)], rn, list, load, wbAdd, wb, alu, g.proc ? 0xFFFFFFFC : 0xFFFFFFFE);
++		*branch = load && (list & 0x8000);
++		*variable = true;
++		return true;
++	}
++	return false;
++}
++
++static bool gen_insn(Gen &g, u32 i, bool cycles, bool *variable, bool *branch)
++{
++	return g.thumb ? gen_thumb(g, i, cycles, variable, branch) : gen_arm(g, i, cycles, variable, branch);
++}
++
++// What one instruction does to registers and flags, from a dry run of its emitter.
++struct InsnUse { bool native, events, stores; u16 regs, wregs, rregs; u32 reads, writes; };
++static InsnUse analyze_insn(const Gen &base, u32 i, bool cycles)
++{
++	Gen a;
++	a.c = base.c; a.proc = base.proc; a.thumb = base.thumb; a.adr = base.adr; a.analyze = true;
++	bool variable, branch;
++	InsnUse u;
++	u.native = gen_insn(a, i, cycles, &variable, &branch);
++	u.regs = a.regs; u.wregs = a.wregs; u.rregs = a.rregs; u.reads = a.reads; u.writes = a.writes; u.events = a.events; u.stores = a.stores;
++	return u;
++}
++
++// One instruction's code inside a function made by begin_function: its condition, native code or a handler call,
++// and its cycles (as run_block counts them: the attributes' fixed cycles in constCycles, plus the rest inside a
++// condition; else what the instruction returns). `want` keeps the instruction's own cycles instead (the self-test).
++static bool gen_step(Gen &g, const JitInsn &in, bool native, bool last, bool selfTest)
++{
++	bool cond = in.flags & F_COND;
++	u16 dirtyBefore = g.dirty;
++	bool psrDirtyBefore = g.psrDirty;
++	if (cond)
++	{
++		// both ways out of the condition leave every flag in its local
++		g.localize();
++		if (CONDITION(in.opcode) < 14) g.cond_expr(CONDITION(in.opcode));
++		else // 0xF's oddities: the interpreter's table
++		{
++			g.materialize();
++			g.get(L_PSR); g.k(24); g.op(W_SHRU); g.k(0xF0); g.op(W_AND); g.k(CONDITION(in.opcode)); g.op(W_OR);
++			g.o.b(W_LOAD8U); g.o.u(0); g.o.u((u32)(uintptr_t)arm_cond_table);
++			g.k(1 << CODE(in.opcode)); g.op(W_AND);
++		}
++		g.o.b(W_IF); g.o.b(W_VOID);
++	}
++	bool want = selfTest || (in.flags & F_VARIABLE), variable = false, branch = false, pushed;
++	if (native)
++	{
++		gen_insn(g, in.opcode, want, &variable, &branch);
++		pushed = want || variable;
++	}
++	else
++	{
++		g.call_handler(in.opcode, in.fn);
++		pushed = true;
++		branch = true; // it may have set next_instruction (synced before the call either way)
++		if (last) { g.load(g.NEXT()); g.set(L_PC); }
++	}
++	if (selfTest) g.add_cycles_stack(); // the function returns 1 if nothing ran (a failed condition)
++	else if (want) { if (cond) { g.k(1); g.op(W_SUB); } g.add_cycles_stack(); }
++	else
++	{
++		if (pushed) g.op(W_DROP);
++		if (cond) g.add_cycles(in.cycles - 1);
++	}
++	if (cond)
++	{
++		g.localize();
++		// a skipped last instruction still moves on: next_instruction past it
++		if (last) { g.op(W_ELSE); g.k(g.adr + g.size()); g.set(L_PC); }
++		g.op(W_END);
++		g.dirty |= dirtyBefore;
++		g.psrDirty |= psrDirtyBefore;
++	}
++	return branch;
++}
++
++// Where a block can go next, as far as the code says: up to 2 addresses (*dynamic if it may go elsewhere, as a BX or
++// a POP {PC} does), and the return address of a call it ends with (0 if none), worth having in its region.
++static int successors(const JitBlock *b, u32 out[2], bool *dynamic, u32 *callReturn)
++{
++	const u32 size = b->thumb ? 2 : 4, n = b->count - 1, adr = b->adr + n * size, i = b->insn[n].opcode;
++	*dynamic = false;
++	*callReturn = 0;
++	if (b->thumb)
++	{
++		if ((i >> 11) == 0x1C) { out[0] = adr + 4 + ((((s32)i << 21) >> 21) << 1); return 1; }
++		if ((i >> 12) == 0xD && ((i >> 8) & 0xF) < 14) { out[0] = adr + 4 + ((s32)(s8)(i & 0xFF) << 1); out[1] = adr + 2; return 2; }
++		if ((i >> 11) == 0x1F && n > 0 && (b->insn[n - 1].opcode >> 11) == 0x1E)
++		{
++			u32 hi = b->insn[n - 1].opcode;
++			out[0] = (adr - 2) + 4 + ((((s32)hi << 21) >> 21) << 12) + ((i & 0x7FF) << 1);
++			*callReturn = adr + 2;
++			return 1;
++		}
++	}
++	else if (CONDITION(i) != 0xF && (i & 0x0E000000) == 0x0A000000)
++	{
++		out[0] = adr + 8 + ((((s32)i << 8) >> 8) << 2);
++		if (i & (1 << 24)) *callReturn = adr + 4;
++		if (CONDITION(i) != 0xE) { out[1] = adr + 4; return 2; }
++		return 1;
++	}
++	if (!is_branch(b->thumb, i)) { out[0] = adr + size; return 1; } // ended for its size, or at an MCR
++	*dynamic = true;
++	return 0;
++}
++
++static JitBlock *block_at(u32 adr, int proc)
++{
++	if (!JIT_MAPPED(adr & 0x0FFFFFFF, proc)) return NULL;
++	uintptr_t f = JIT_COMPILED_FUNC(adr, proc);
++	return f && f != JIT_INTERPRET ? (JitBlock *)f : NULL;
++}
++
++// A region's function: blocks that branch to one another run in one call. It takes the block to start at; between
++// blocks it does what NDSSystem.cpp's loop does (nds_timer, and stopping at the limit, an event, a halt), then goes on
++// inside the region if the next block is there and still current, else returns (instruct_adr = the next PC).
++// Registers stay in locals throughout; flags are back in L_PSR at every block's end.
++static void gen_region(const std::vector<JitBlock *> &rb, Out &out)
++{
++	const u32 N = rb.size();
++	Gen g;
++	g.c = rb[0]->proc ? &NDS_ARM7 : &NDS_ARM9;
++	g.proc = rb[0]->proc;
++	g.thumb = rb[0]->thumb;
++	const u32 size = g.size();
++	JitContext *ctx = &jitContext[g.proc];
++	const u32 freezeMask = g.proc ? (CPU_FREEZE_WAIT_IRQ | CPU_FREEZE_OVERCLOCK_HACK) : CPU_FREEZE_WAIT_IRQ;
++
++	// analysis: each block's instructions, the registers to keep in locals
++	std::vector<std::vector<InsnUse> > use(N);
++	for (u32 r = 0; r < N; r++)
++	{
++		const JitBlock *b = rb[r];
++		use[r].resize(b->count);
++		for (u32 n = 0; n < b->count; n++)
++		{
++			g.adr = b->adr + n * size;
++			use[r][n] = analyze_insn(g, b->insn[n].opcode, b->insn[n].flags & F_VARIABLE);
++			if (use[r][n].native) g.cached |= use[r][n].regs;
++		}
++	}
++
++	// where each block can go in the region, and so which registers memory may lack at each block's start: what its
++	// region predecessors may have changed (entered from outside, locals were just loaded: none)
++	std::vector<std::vector<u32> > next(N);
++	std::vector<bool> dynamicEnd(N);
++	for (u32 r = 0; r < N; r++)
++	{
++		u32 succ[2];
++		bool dynamic;
++		u32 callReturn;
++		int ns = successors(rb[r], succ, &dynamic, &callReturn);
++		dynamicEnd[r] = dynamic;
++		if (dynamic)
++			for (u32 q = 0; q < N && next[r].size() < 12; q++) next[r].push_back(q); // anywhere in the region
++		else
++			for (int s = 0; s < ns; s++)
++				for (u32 q = 0; q < N; q++) if (rb[q]->adr == succ[s]) next[r].push_back(q);
++	}
++	std::vector<u16> dirtyIn(N, 0), dirtyOut(N, 0);
++	for (bool changed = true; changed;)
++	{
++		changed = false;
++		for (u32 r = 0; r < N; r++)
++		{
++			u16 w = 0;
++			for (u32 n = 0; n < rb[r]->count; n++) if (use[r][n].native) w |= use[r][n].wregs;
++			u16 out = dirtyIn[r] | w;
++			if (out != dirtyOut[r]) dirtyOut[r] = out, changed = true;
++			for (size_t q = 0; q < next[r].size(); q++)
++				if ((dirtyIn[next[r][q]] | out) != dirtyIn[next[r][q]]) dirtyIn[next[r][q]] |= out, changed = true;
++		}
++	}
++	u16 dirtyAny = 0;
++	for (u32 r = 0; r < N; r++) dirtyAny |= dirtyOut[r];
++
++	g.inRegion = true;
++	g.load_regs();
++	g.load_psr();
++	g.localize();
++	g.load((u32)(uintptr_t)&ctx->limit); g.load((u32)(uintptr_t)&ctx->start); g.op(W_SUB); g.set(L_BUDGET); // its cycles may reach this
++	g.get(L_ENTRY); g.set(L_BLK);
++	g.o.b(0x03); g.o.b(W_VOID); // loop $top
++	g.o.b(0x02); g.o.b(W_VOID); // block $exit
++	for (u32 r = 0; r < N; r++) { g.o.b(0x02); g.o.b(W_VOID); } // block $b(N-1) .. $b0
++	g.get(L_BLK);
++	g.o.b(0x0E); g.o.u(N); for (u32 r = 0; r <= N; r++) g.o.u(r); // br_table $b0 .. $b(N-1), default $exit
++	for (u32 r = 0; r < N; r++)
++	{
++		g.op(W_END); // $b_r: its code follows
++		const JitBlock *b = rb[r];
++		const u32 toTop = N - r, toExit = N - 1 - r; // br depths from this block's top level
++		// what's in locals is current; memory may lack what the blocks that lead here changed
++		g.dirty = dirtyIn[r] & g.cached;
++		g.inLocal = FALL;
++		g.psrDirty = true;
++		g.get(L_CYC); g.set(L_BSTART);
++
++		std::vector<u32> liveAfter(b->count);
++		u32 live = FALL;
++		for (int n = b->count - 1; n >= 0; n--)
++		{
++			liveAfter[n] = live;
++			const InsnUse &u = use[r][n];
++			if (!u.native || (b->insn[n].flags & F_COND)) live = FALL;
++			else live = (live & ~u.writes) | u.reads;
++		}
++		bool lastBranch = false, touchesMemory = false;
++		for (u32 n = 0; n < b->count; n++)
++		{
++			g.adr = b->adr + n * size;
++			g.live = liveAfter[n];
++			lastBranch = gen_step(g, b->insn[n], use[r][n].native, n == b->count - 1, false);
++			if (!use[r][n].native || (b->insn[n].flags & F_VARIABLE) || use[r][n].events) touchesMemory = true; // handlers, memory ops, MSR
++		}
++		if (!lastBranch) { g.k(g.adr + size); g.set(L_PC); }
++		g.add_cycles(b->constCycles);
++		g.localize();
++
++		// stop where NDSSystem.cpp's loop would after this block: past the limit; after anything that could have raised
++		// an event or halted the CPU, at those too
++		g.get(L_CYC); if (g.proc) { g.k(1); g.op(W_SHL); } g.get(L_BUDGET); g.op(0x4A /* gt_s */);
++		if (touchesMemory)
++		{
++			g.k(0); g.o.b(W_LOAD8U); g.o.u(0); g.o.u((u32)(uintptr_t)jit_reschedule_flag()); g.op(W_OR);
++			g.k(0); g.o.b(W_LOAD8U); g.o.u(0); g.o.u((u32)(uintptr_t)&execute); g.op(W_EQZ); g.op(W_OR);
++			g.load((u32)(uintptr_t)&g.c->freeze); g.k(freezeMask); g.op(W_AND); g.op(W_OR);
++			g.load((u32)(uintptr_t)&nds.freezeBus); g.op(W_OR);
++		}
++		if (countExits)
++		{
++			g.set(L_A);
++			g.k(0); g.load((u32)(uintptr_t)&exitCounts[3]); g.k(1); g.op(W_ADD); g.store((u32)(uintptr_t)&exitCounts[3]);
++			{ u32 at = (u32)(uintptr_t)&exitCounts[g.proc ? 6 : 5]; g.k(0); g.load(at); g.k(b->count); g.op(W_ADD); g.store(at); } // instructions: ARM9 [5], ARM7 [6]
++			bool idle = false;
++			{
++				u32 sc[2], cr; bool dyn;
++				int ns = successors(b, sc, &dyn, &cr);
++				bool self = !dyn && ns == 2 && sc[0] == b->adr; // a conditional branch back to its start
++				u16 written = 0, inputs = 0;
++				bool clean = self;
++				for (u32 n = 0; n < b->count && clean; n++)
++				{
++					const InsnUse &u = use[r][n];
++					if (!u.native || u.stores || u.events) clean = false;
++					inputs |= u.rregs & ~written;
++					written |= u.wregs;
++				}
++				idle = clean && !(written & inputs);
++			}
++			for (int w = 0; w < 1 + idle; w++) // all blocks' cycles [8 + proc], idle-shaped ones' [10 + proc]
++			{
++				u32 at = (u32)(uintptr_t)&idleCounts[(w ? 2 : 0) + g.proc];
++				g.k(0); g.load(at); g.get(L_CYC); g.get(L_BSTART); g.op(W_SUB); g.op(W_ADD); g.store(at);
++			}
++			g.get(L_A); g.o.b(W_IF); g.o.b(W_VOID); g.k(0); g.load((u32)(uintptr_t)&exitCounts[0]); g.k(1); g.op(W_ADD); g.store((u32)(uintptr_t)&exitCounts[0]); g.op(W_END);
++			g.get(L_A);
++		}
++		g.o.b(0x0D); g.o.u(toExit); // br_if $exit
++
++		// the next block, if it's here and still current
++		const std::vector<u32> &candidates = next[r];
++		for (size_t ci = 0; ci < candidates.size(); ci++)
++		{
++			const JitBlock *t = rb[candidates[ci]];
++			g.get(L_PC); g.k(t->adr); g.op(W_EQ);
++			g.o.b(W_IF); g.o.b(W_VOID);
++			g.load((u32)(uintptr_t)&JIT_COMPILED_FUNC(t->adr, t->proc)); g.k((u32)(uintptr_t)t); g.op(W_EQ);
++			// a static branch can't change Thumb (native code doesn't); a BX, POP {PC} or handler can
++			if (dynamicEnd[r]) { g.get(L_PSR); g.k(5); g.op(W_SHRU); g.k(1); g.op(W_AND); g.k(t->thumb); g.op(W_EQ); g.op(W_AND); }
++			g.o.b(W_IF); g.o.b(W_VOID);
++			if (candidates[ci] == r + 1) { g.o.b(0x0C); g.o.u(2); } // br $b(r+1): its code follows this block's
++			else { g.k(candidates[ci]); g.set(L_BLK); g.o.b(0x0C); g.o.u(toTop + 2); } // br $top
++			g.op(W_END);
++			g.op(W_END);
++		}
++		if (countExits)
++		{
++			u32 sc[2], cr;
++			bool dyn;
++			successors(b, sc, &dyn, &cr);
++			u32 at = (u32)(uintptr_t)&exitCounts[dyn ? 2 : 1];
++			g.k(0); g.load(at); g.k(1); g.op(W_ADD); g.store(at);
++		}
++		g.o.b(0x0C); g.o.u(toExit); // br $exit
++	}
++	g.op(W_END); // $exit
++	g.dirty = dirtyAny & g.cached;
++	g.inLocal = FALL;
++	g.psrDirty = true;
++	g.flush();
++	g.k(0); g.get(L_PC); g.store(g.ADR());
++	g.get(L_CYC);
++	g.op(W_RETURN);
++	g.op(W_END); // loop
++	g.op(0x00); // unreachable
++	g.op(W_END);
++
++	out.u(1); out.u(L_COUNT - 1); out.b(W_I32); // locals after the parameter
++	out.bytes(g.o.v);
++}
++
++// A module of the given function bodies (each an (i32) -> i32 exported as "0", "1", ...).
++static void gen_module(const std::vector<std::vector<u8> > &bodies, Out &m)
++{
++	static const u8 header[] = { 0, 'a', 's', 'm', 1, 0, 0, 0 };
++	m.v.assign(header, header + 8);
++	Out sec;
++	// types
++	sec.v.clear(); sec.u(3);
++	sec.b(0x60); sec.u(0); sec.u(1); sec.b(W_I32);
++	sec.b(0x60); sec.u(1); sec.b(W_I32); sec.u(1); sec.b(W_I32);
++	sec.b(0x60); sec.u(2); sec.b(W_I32); sec.b(W_I32); sec.u(1); sec.b(W_I32);
++	m.b(1); m.u(sec.v.size()); m.bytes(sec.v);
++	// imports: e.m (memory), e.t (table)
++	sec.v.clear(); sec.u(2);
++#ifdef __EMSCRIPTEN_PTHREADS__
++	sec.name("e"); sec.name("m"); sec.b(2); sec.b(3); sec.u(1); sec.u(65536); // shared, as the threaded build's memory is
++#else
++	sec.name("e"); sec.name("m"); sec.b(2); sec.b(0); sec.u(1);
++#endif
++	sec.name("e"); sec.name("t"); sec.b(1); sec.b(0x70); sec.b(0); sec.u(1);
++	m.b(2); m.u(sec.v.size()); m.bytes(sec.v);
++	// functions
++	sec.v.clear(); sec.u(bodies.size());
++	for (size_t i = 0; i < bodies.size(); i++) sec.u(T_OP);
++	m.b(3); m.u(sec.v.size()); m.bytes(sec.v);
++	// exports
++	sec.v.clear(); sec.u(bodies.size());
++	for (size_t i = 0; i < bodies.size(); i++) { char n[12]; sprintf(n, "%u", (unsigned)i); sec.name(n); sec.b(0); sec.u(i); }
++	m.b(7); m.u(sec.v.size()); m.bytes(sec.v);
++	// code
++	sec.v.clear(); sec.u(bodies.size());
++	for (size_t i = 0; i < bodies.size(); i++) { sec.u(bodies[i].size()); sec.bytes(bodies[i]); }
++	m.b(10); m.u(sec.v.size()); m.bytes(sec.v);
++}
++
++// Loads the module made of `bodies` and points `slots` at its functions. False if it failed.
++static bool load_module(const std::vector<std::vector<u8> > &bodies, const std::vector<u32> &slots)
++{
++	Out m;
++	gen_module(bodies, m);
++	stats[6]++;
++	return jit_js_load(m.v.data(), m.v.size(), slots.data(), slots.size());
++}
++
++// Regions: a function's table slot, and how many of its blocks are still current (the slot is freed at none).
++struct RegionRec { u32 slot, live; };
++static std::vector<RegionRec> regions;
++static const u32 REGION_BLOCKS = 32; // at most
++
++// The blocks a region starting at `h` takes: the ones its branches reach (and calls return to), breadth first,
++// decoded already, not in a region yet, of its CPU and instruction set.
++static void form_region(JitBlock *h, std::vector<JitBlock *> &rb)
++{
++	rb.clear();
++	rb.push_back(h);
++	for (size_t q = 0; q < rb.size() && rb.size() < REGION_BLOCKS; q++)
++	{
++		u32 succ[3];
++		bool dynamic;
++		u32 callReturn;
++		int ns = successors(rb[q], succ, &dynamic, &callReturn);
++		if (callReturn) succ[ns++] = callReturn;
++		for (int s = 0; s < ns && rb.size() < REGION_BLOCKS; s++)
++		{
++			JitBlock *x = block_at(succ[s], h->proc);
++			if (!x || x->thumb != h->thumb || x->proc != h->proc) continue; // (in another region too: copies are fine)
++			if (std::find(rb.begin(), rb.end(), x) != rb.end()) continue;
++			rb.push_back(x);
++		}
++	}
++}
++
++// Compiles regions from the hot blocks still in use, modules of several.
++static void compile_hot()
++{
++	std::vector<std::vector<u8> > bodies;
++	std::vector<u32> slots;
++	std::vector<std::vector<JitBlock *> > made;
++	size_t bytes = 0;
++	auto flush = [&]() {
++		if (bodies.empty()) return;
++		if (load_module(bodies, slots))
++			for (size_t i = 0; i < made.size(); i++)
++			{
++				RegionRec rec = { slots[i], 0 };
++				regions.push_back(rec);
++				for (size_t e = 0; e < made[i].size(); e++)
++				{
++					JitBlock *b = made[i][e];
++					if (b->fn) continue; // homed in an earlier region: a copy here
++					b->fn = slots[i]; b->entry = e; b->region = regions.size() - 1;
++					regions.back().live++;
++					stats[5]++;
++				}
++			}
++		else
++			for (size_t i = 0; i < made.size(); i++)
++			{
++				freeSlots.push_back(slots[i]);
++				for (size_t e = 0; e < made[i].size(); e++) made[i][e]->hits = 0x80000000; // not again
++			}
++		bodies.clear(); slots.clear(); made.clear(); bytes = 0;
++	};
++	std::vector<JitBlock *> rb;
++	for (size_t n = 0; n < hot.size(); n++)
++	{
++		JitBlock *h = hot[n];
++		if (h->fn || JIT_COMPILED_FUNC(h->adr, h->proc) != (uintptr_t)h) continue;
++		bool taken = false;
++		for (size_t m = 0; m < made.size() && !taken; m++) taken = std::find(made[m].begin(), made[m].end(), h) != made[m].end();
++		if (taken) continue;
++		form_region(h, rb);
++		Out body;
++		for (;;)
++		{
++			body.v.clear();
++			gen_region(rb, body);
++			if (body.v.size() + 64 <= MODULE_MAX || rb.size() == 1) break;
++			rb.resize((rb.size() + 1) / 2); // too big for one module: fewer blocks
++		}
++		if (body.v.size() + 64 > MODULE_MAX) { h->hits = 0x80000000; continue; }
++		if (bytes + body.v.size() + 64 > MODULE_MAX) flush();
++		u32 slot = alloc_slot();
++		if (!slot) break;
++		bodies.push_back(body.v); slots.push_back(slot); made.push_back(rb);
++		bytes += body.v.size() + 12;
++	}
++	flush();
++	hot.clear();
++}
++
++//=====================================================================================================================
++
++static void reset_blocks()
++{
++	memset(JIT.MAIN_MEM, 0, sizeof(JIT.MAIN_MEM));
++	memset(JIT.SWIRAM, 0, sizeof(JIT.SWIRAM));
++	memset(JIT.ARM9_ITCM, 0, sizeof(JIT.ARM9_ITCM));
++	memset(JIT.ARM9_LCDC, 0, sizeof(JIT.ARM9_LCDC));
++	memset(JIT.ARM9_BIOS, 0, sizeof(JIT.ARM9_BIOS));
++	memset(JIT.ARM7_BIOS, 0, sizeof(JIT.ARM7_BIOS));
++	memset(JIT.ARM7_ERAM, 0, sizeof(JIT.ARM7_ERAM));
++	memset(JIT.ARM7_WIRAM, 0, sizeof(JIT.ARM7_WIRAM));
++	memset(JIT.ARM7_WRAM, 0, sizeof(JIT.ARM7_WRAM));
++	memset(recompile_counts, 0, sizeof(recompile_counts));
++	for (size_t n = 0; n < regions.size(); n++)
++		if (regions[n].live) freeSlots.push_back(regions[n].slot);
++	regions.clear();
++	blocks.clear();
++	hot.clear();
++	arenaUsed = 0;
++	stats[2]++;
++}
++
++template<int PROCNUM>
++static u32 compile_block()
++{
++	armcpu_t *c = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
++	const u32 start = c->instruct_adr;
++	const bool thumb = c->CPSR.bits.T;
++	const u32 size = thumb ? 2 : 4;
++	const u32 max = CommonSettings.jit_max_block_size;
++
++	size_t bytes = sizeof(JitBlock) + (max - 1) * sizeof(JitInsn);
++	if (arenaUsed + bytes > ARENA_SIZE) reset_blocks();
++	JitBlock *b = (JitBlock *)(arena + arenaUsed);
++	stats[0]++;
++	b->adr = start;
++	b->thumb = thumb;
++	b->proc = PROCNUM;
++	b->constCycles = 0;
++	b->hits = 0;
++	b->fn = 0;
++	b->entry = 0;
++	b->region = 0;
++
++	u32 interpreted = 0, i = 0;
++	for (bool last = false; !last; i++)
++	{
++		u32 adr = start + i * size;
++		u32 opcode = thumb ? _MMU_read16<PROCNUM, MMU_AT_CODE>(adr) : _MMU_read32<PROCNUM, MMU_AT_CODE>(adr);
++		last = is_branch(thumb, opcode) || i >= max - 1;
++		bool cond = is_conditional(thumb, opcode);
++		int cycles = fixed_cycles(thumb, opcode, c);
++		JitInsn &in = b->insn[i];
++		in.fn = thumb ? thumb_instructions_set[PROCNUM][opcode >> 6] : arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(opcode)];
++		in.opcode = opcode;
++		in.cycles = cycles;
++		in.flags = (cond ? F_COND : 0) | (cycles == 0 ? F_VARIABLE : 0);
++		b->constCycles += cond ? 1 : cycles;
++		interpreted += thumb ? interpret_one<PROCNUM, 1>() : interpret_one<PROCNUM, 0>();
++	}
++	b->count = i;
++	arenaUsed += (sizeof(JitBlock) + (i - 1) * sizeof(JitInsn) + 7) & ~(size_t)7;
++	JIT_COMPILED_FUNC(start, PROCNUM) = (uintptr_t)b;
++	blocks.push_back(b);
++	return interpreted;
++}
++
++template<int PROCNUM> u32 arm_jit_compile()
++{
++	armcpu_t *c = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
++	u32 adr = c->instruct_adr;
++	if (!JIT_MAPPED(adr & 0x0FFFFFFF, PROCNUM))
++		return c->CPSR.bits.T ? interpret_one<PROCNUM, 1>() : interpret_one<PROCNUM, 0>();
++	u32 mask_adr = (adr & 0x07FFFFFE) >> 4;
++	if (((recompile_counts[mask_adr >> 1] >> 4 * (mask_adr & 1)) & 0xF) > 8)
++	{
++		JIT_COMPILED_FUNC(adr, PROCNUM) = JIT_INTERPRET;
++		return c->CPSR.bits.T ? interpret_one<PROCNUM, 1>() : interpret_one<PROCNUM, 0>();
++	}
++	recompile_counts[mask_adr >> 1] += 1 << 4 * (mask_adr & 1);
++	return compile_block<PROCNUM>();
++}
++
++template<int PROCNUM> u32 arm_jit_run(uintptr_t f)
++{
++	armcpu_t *c = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
++	if (f == JIT_INTERPRET)
++	{
++		stats[3]++;
++		return c->CPSR.bits.T ? interpret_one<PROCNUM, 1>() : interpret_one<PROCNUM, 0>();
++	}
++	JitBlock *b = (JitBlock *)f;
++	// A block is decoded for one instruction set; the same address run in the other one decodes again.
++	if (b->thumb != c->CPSR.bits.T) { stats[4]++; return compile_block<PROCNUM>(); }
++	if (b->fn) { stats[7]++; return ((u32 (*)(u32))(uintptr_t)b->fn)(b->entry); }
++	stats[8]++;
++	if (++b->hits == HOT && wasmOn) hot.push_back(b);
++	return run_block<PROCNUM>(b);
++}
++
++template u32 arm_jit_compile<0>();
++template u32 arm_jit_compile<1>();
++template u32 arm_jit_run<0>(uintptr_t);
++template u32 arm_jit_run<1>(uintptr_t);
++
++void arm_jit_verify()
++{
++	if (!CommonSettings.use_jit) return;
++	size_t keep = 0;
++	for (size_t n = 0; n < blocks.size(); n++)
++	{
++		JitBlock *b = blocks[n];
++		uintptr_t &slot = JIT_COMPILED_FUNC(b->adr, b->proc);
++		bool live = slot == (uintptr_t)b; // else replaced or cleared by a write
++		if (live && (b->adr & 0x0F000000) == 0x02000000)
++		{
++			u8 *mem = MMU.MAIN_MEM + (b->adr & _MMU_MAIN_MEM_MASK);
++			for (u32 i = 0; i < b->count && live; i++)
++				live = b->thumb ? T1ReadWord_guaranteedAligned(mem, i * 2) == b->insn[i].opcode
++				                : T1ReadLong_guaranteedAligned(mem, i * 4) == b->insn[i].opcode;
++			if (!live) { slot = 0; stats[1]++; }
++		}
++		if (!live) { if (b->fn && !--regions[b->region].live) freeSlots.push_back(regions[b->region].slot); continue; }
++		blocks[keep++] = b;
++	}
++	blocks.resize(keep);
++	if (!hot.empty()) compile_hot();
++}
++
++void arm_jit_reset(bool enable, bool suppress_msg)
++{
++	// JIT.MAIN_MEM covers a retail DS's 4 MB; a debug console's 16 would write past it
++	if (_MMU_MAIN_MEM_MASK > 0x3FFFFF) CommonSettings.use_jit = false;
++	saveBlockSizeJIT = CommonSettings.jit_max_block_size;
++	if (!arena) arena = (u8 *)malloc(ARENA_SIZE);
++	init_jit_mem();
++	reset_blocks();
++}
++
++void arm_jit_close()
++{
++	reset_blocks();
++}
++
++//=====================================================================================================================
++//   Debugging
++//=====================================================================================================================
++
++// 0/1 ARM9/ARM7 instruct_adr, 2 blocks, 3 arena bytes, 4/5 freeze, 6/7 CPSR, 8+ stats (read and cleared),
++// 20/21 the WebAssembly tier off/on
++extern "C" EMSCRIPTEN_KEEPALIVE u32 jitDebug(int k)
++{
++	switch (k)
++	{
++		case 0: return NDS_ARM9.instruct_adr;
++		case 1: return NDS_ARM7.instruct_adr;
++		case 2: return blocks.size();
++		case 3: return arenaUsed;
++		case 4: return NDS_ARM9.freeze;
++		case 5: return NDS_ARM7.freeze;
++		case 6: return NDS_ARM9.CPSR.val;
++		case 7: return NDS_ARM7.CPSR.val;
++		case 20: case 21: wasmOn = k == 21; arm_jit_reset(true); return 0;
++		case 22: case 23: inlineMem = k == 23; arm_jit_reset(true); return 0;
++		case 34: return jitSlice;
++		case 32: countExits = true; memset(exitCounts, 0, sizeof(exitCounts)); arm_jit_reset(true); return 0;
++		case 33: printf("region calls %u, blocks run in them %u; returned at the limit/an event %u, no static target here %u, a dynamic branch %u\n", stats[7], exitCounts[3], exitCounts[0], exitCounts[1], exitCounts[2]); printf("  instructions run in regions: ARM9 %u, ARM7 %u\n", exitCounts[5], exitCounts[6]); printf("  cycles in regions: ARM9 %u (idle loops %u), ARM7 %u (idle loops %u)\n", idleCounts[0], idleCounts[2], idleCounts[1], idleCounts[3]); memset(idleCounts, 0, sizeof(idleCounts)); memset(exitCounts, 0, sizeof(exitCounts)); stats[7] = 0; return 0;
++		case 30: countHandlers = true; memset(handlerCounts, 0, sizeof(handlerCounts)); arm_jit_reset(true); return 0;
++		case 31: // the 40 most called handlers, and their total
++		{
++			u64 total = 0;
++			for (int p = 0; p < 2; p++) for (int i = 0; i < 4096 + 1024; i++) total += handlerCounts[p][i];
++			printf("handler calls: %llu\n", (unsigned long long)total);
++			for (int n = 0; n < 40; n++)
++			{
++				int bp = 0, bi = 0;
++				for (int p = 0; p < 2; p++) for (int i = 0; i < 4096 + 1024; i++) if (handlerCounts[p][i] > handlerCounts[bp][bi]) bp = p, bi = i;
++				if (!handlerCounts[bp][bi]) break;
++				printf("%10u ARM%d %s\n", handlerCounts[bp][bi], bp ? 7 : 9, bi >= 4096 ? thumb_instruction_names[bi - 4096] : arm_instruction_names[bi]);
++				handlerCounts[bp][bi] = 0;
++			}
++			return 0;
++		}
++	}
++	if (k >= 8 && k < 24) { u32 v = stats[k - 8]; stats[k - 8] = 0; return v; }
++	if (k >= 0x1000) MODULE_MAX = k; // bytes a module may take
++	if (k >= 200 && k < 0x1000) jitSlice = k - 200; // the CPUs' slice: 200 + cycles
++	return 0;
++}
++
++// Differential test of the native code: random instructions it compiles natively, on random registers and flags, run
++// by the interpreter's handler and by a one-instruction function; registers, flags, next_instruction, cycles and a
++// window of RAM must agree. Returns the number of mismatches (printed). Needs a loaded game (for the MMU).
++static u32 rng = 1;
++static u32 rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++static u32 rnd_value(bool memory)
++{
++	if (memory) return rnd() & 1 ? 0x02300000 + (rnd() & 0x7FFF) : MMU.DTCMRegion + (rnd() & 0x1FFF);
++	static const u32 special[] = { 0, 1, 2, 31, 32, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE, 0x80000001 };
++	switch (rnd() % 4)
++	{
++		case 0: return special[rnd() % 10];
++		case 1: return rnd() & 0xFF;
++		default: return rnd();
++	}
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE u32 jitSelfTest(u32 seed, u32 count)
++{
++	rng = seed ? seed : 1;
++	armcpu_t *c = &NDS_ARM9;
++	const u32 WIN = 0x02300000, WIN_SIZE = 0x10000;
++	static u8 init[0x10000], ram0[0x10000], ram1[0x10000], dtcm0[0x4000], dtcm1[0x4000], dtcmInit[0x4000];
++	u32 bad = 0, done = 0;
++	while (done < count)
++	{
++		// a batch of tests, one function each
++		const u32 BATCH = 64;
++		std::vector<std::vector<u8> > bodies;
++		std::vector<u32> ops, slots;
++		std::vector<bool> thumbs;
++		while (bodies.size() < BATCH)
++		{
++			bool thumb = rnd() & 1;
++			u32 i = thumb ? rnd() & 0xFFFF : rnd();
++			// ARM loads/stores by register: a small LSL, so the address stays in the test window
++			if (!thumb && (i & 0x0E000010) == 0x06000000) i = (i & ~0xFE0u) | ((rnd() % 4) << 7);
++			Gen g;
++			g.c = c; g.proc = 0; g.thumb = thumb; g.adr = 0x02380000 + (rnd() & 0xFFC);
++			InsnUse u = analyze_insn(g, i, true);
++			if (!u.native) continue;
++			// a function as gen_block makes one, of this instruction alone, returning its own cycles (1 if skipped)
++			JitInsn in = {};
++			in.opcode = i;
++			in.flags = is_conditional(thumb, i) ? F_COND : 0;
++			g.cached = u.regs;
++			g.live = rnd() & 1 ? FALL : rnd() & FALL; // dead flags must not break what's live
++			g.load_regs();
++			g.load_psr();
++			g.k(g.adr + g.size()); g.set(L_PC);
++			gen_step(g, in, true, true, true);
++			g.flush();
++			g.k(0); g.get(L_PC); g.store(g.NEXT());
++			g.get(L_CYC); g.k(1); g.get(L_CYC); g.op(0x1B /* select */);
++			g.op(W_END);
++			Out body;
++			body.u(1); body.u(L_COUNT - 1); body.b(W_I32); body.bytes(g.o.v);
++			bodies.push_back(body.v);
++			ops.push_back(i); thumbs.push_back(thumb);
++			ops.push_back(g.adr);
++			ops.push_back(g.live);
++			slots.push_back(alloc_slot());
++		}
++		if (!load_module(bodies, slots)) { printf("selftest: module failed\n"); return 0xFFFFFFFF; }
++		for (u32 t = 0; t < bodies.size(); t++)
++		{
++			u32 i = ops[3 * t], adr = ops[3 * t + 1], liveMask = (ops[3 * t + 2] << 28) | 0x0FFFFFFF;
++			bool thumb = thumbs[t];
++			u32 size = thumb ? 2 : 4;
++			// registers: memory instructions get addresses in the window
++			bool memory = thumb ? ((i >> 12) == 5 || (i >> 13) == 3 || (i >> 12) == 8 || (i >> 12) == 9 || (i >> 11) == 9 || (i >> 12) == 0xB || (i >> 12) == 0xC)
++			                    : ((i & 0x0C000000) == 0x04000000 || ((i & 0x0E000090) == 0x00000090 && (i & 0x60)) || (i & 0x0E000000) == 0x08000000 || (i & 0x0FB00FF0) == 0x01000090);
++			u32 regs[16], cpsr = (rnd() & 0xF0000000) | 0x1F | (thumb ? 0x20 : 0);
++			for (int r = 0; r < 15; r++) regs[r] = rnd_value(memory);
++			if (memory && thumb && (i >> 12) == 5) regs[(i >> 6) & 7] = rnd() & 0x3FFF; // [Rb, Ro]: a small Ro
++			if (memory && !thumb && !((i & 0x0C000000) == 0x04000000 && !(i & (1 << 25))) && !((i & 0x0E000090) == 0x00000090 && (i & (1 << 22))))
++				regs[i & 0xF] = rnd() & 0xFF; // a register offset: small
++			// Thumb NEG of 0x80000000: the interpreter's V is 0 (its signed 0 - INT_MIN is undefined in C, folded away);
++			// the hardware's, and ours, is 1
++			if (thumb && (i & 0xFFC0) == 0x4240 && regs[(i >> 3) & 7] == 0x80000000) regs[(i >> 3) & 7] = 0x80000001;
++			for (u32 a = 0; a < WIN_SIZE; a++) init[a] = rnd();
++			for (u32 a = 0; a < 0x4000; a++) dtcmInit[a] = rnd();
++			u32 state[2][20], cyc[2];
++			for (int run = 0; run < 2; run++)
++			{
++				memcpy(MMU.MAIN_MEM + (WIN & 0x3FFFFF), init, WIN_SIZE);
++				memcpy(MMU.ARM9_DTCM, dtcmInit, 0x4000);
++				for (int r = 0; r < 15; r++) c->R[r] = regs[r];
++				c->CPSR.val = cpsr;
++				c->instruct_adr = adr; c->next_instruction = adr + size; c->R[15] = adr + 2 * size;
++				if (run == 0)
++				{
++					if (!thumb && is_conditional(false, i) && !TEST_COND(CONDITION(i), CODE(i), c->CPSR)) cyc[0] = 1;
++					else cyc[0] = thumb ? thumb_instructions_set[0][i >> 6](i) : arm_instructions_set[0][INSTRUCTION_INDEX(i)](i);
++				}
++				else cyc[1] = ((u32 (*)(u32))(uintptr_t)slots[t])(0);
++				for (int r = 0; r < 15; r++) state[run][r] = c->R[r];
++				state[run][15] = c->CPSR.val & liveMask; // dead flags aren't computed
++				state[run][16] = c->next_instruction;
++				memcpy(run ? ram1 : ram0, MMU.MAIN_MEM + (WIN & 0x3FFFFF), WIN_SIZE);
++				memcpy(run ? dtcm1 : dtcm0, MMU.ARM9_DTCM, 0x4000);
++			}
++			bool same = cyc[0] == cyc[1] && !memcmp(state[0], state[1], 17 * 4) && !memcmp(ram0, ram1, WIN_SIZE) && !memcmp(dtcm0, dtcm1, 0x4000);
++			if (!same)
++			{
++				bad++;
++				if (bad <= 30)
++				{
++					printf("MISMATCH %s %08X at %08X cpsr %08X cycles %u/%u\n", thumb ? "thumb" : "arm", i, adr, cpsr, cyc[0], cyc[1]);
++					for (int r = 0; r < 17; r++)
++						if (state[0][r] != state[1][r]) printf("  %s: in %08X interp %08X wasm %08X\n", r < 15 ? "R" : r == 15 ? "CPSR" : "next", r < 15 ? regs[r] : 0, state[0][r], state[1][r]);
++					if (memcmp(ram0, ram1, WIN_SIZE)) printf("  RAM differs\n");
++				}
++			}
++			freeSlots.push_back(slots[t]);
++			done++;
++		}
++	}
++	return bad;
++}
++#endif
+diff --git a/desmume/src/armcpu.cpp b/desmume/src/armcpu.cpp
+index b3182045..76b542b0 100644
+--- a/desmume/src/armcpu.cpp
++++ b/desmume/src/armcpu.cpp
+@@ -740,8 +740,12 @@ u32 armcpu_exec()
+ 	if (jit)
+ 	{
+ 		ARMPROC.instruct_adr &= ARMPROC.CPSR.bits.T?0xFFFFFFFE:0xFFFFFFFC;
+-		ArmOpCompiled f = (ArmOpCompiled)JIT_COMPILED_FUNC(ARMPROC.instruct_adr, PROCNUM);
+-		return f ? f() : arm_jit_compile<PROCNUM>();
++		// linkcable.app: a page with no block table (I/O, palettes, OAM, the GBA slot...) has a NULL row, and the lookup
++		// below read through it into low memory: garbage taken for a block ("index out of bounds", every frame after).
++		// arm_jit_compile interprets such code itself.
++		if (!JIT_MAPPED(ARMPROC.instruct_adr & 0x0FFFFFFF, PROCNUM)) return arm_jit_compile<PROCNUM>();
++		uintptr_t f = JIT_COMPILED_FUNC(ARMPROC.instruct_adr, PROCNUM);
++		return f ? arm_jit_run<PROCNUM>(f) : arm_jit_compile<PROCNUM>();
+ 	}
+ 
+ 	return armcpu_exec<PROCNUM>();
+diff --git a/desmume/src/cp15.cpp b/desmume/src/cp15.cpp
+index 7faf1ba9..ec0aa0c7 100644
+--- a/desmume/src/cp15.cpp
++++ b/desmume/src/cp15.cpp
+@@ -411,6 +411,7 @@ BOOL armcp15_t::moveARM2CP(u32 val, u8 CRn, u8 CRm, u8 opcode1, u8 opcode2)
+ 		{
+ 			//CP15wait4IRQ;
+ 			NDS_ARM9.freeze = CPU_FREEZE_IRQ_IE_IF;
++			{ extern void onArm9Halt(); onArm9Halt(); } // run queued game-function calls (wasm-port stubs) while the game idles
+ 			//IME set deliberately omitted: only SWI sets IME to 1
+ 			return TRUE;
+ 		}
+diff --git a/desmume/src/gfx3d.cpp b/desmume/src/gfx3d.cpp
+index 7f9f0e5d..d288011b 100644
+--- a/desmume/src/gfx3d.cpp
++++ b/desmume/src/gfx3d.cpp
+@@ -1168,6 +1168,7 @@ static void gfx3d_glRestoreMatrix(u32 v)
+ 	{
+ 		//out of bounds errors function fully properly, but set errors
+ 		MMU_new.gxstat.se = (v >= 31) ? 1 : 0; //(not sure, this might be off by 1)
++		v &= 31; // the hardware reads bits 0-4 only: a game's larger value indexed past the stack (wasm trap)
+ 		
+ 		MatrixCopy(mtxCurrent[MATRIXMODE_POSITION], mtxStackPosition.matrix[v]);
+ 		MatrixCopy(mtxCurrent[MATRIXMODE_POSITION_VECTOR], mtxStackPositionVector.matrix[v]);
+diff --git a/desmume/src/libretro-common/rthreads/rthreads.c b/desmume/src/libretro-common/rthreads/rthreads.c
+index 45d84f5d..6365ebb3 100644
+--- a/desmume/src/libretro-common/rthreads/rthreads.c
++++ b/desmume/src/libretro-common/rthreads/rthreads.c
+@@ -315,7 +315,7 @@ void sthread_setname(sthread_t *thread, const char *name)
+    if (!thread)
+       return;
+    // TODO: implement that for Windows (and Mac?) too.
+-#if !defined(USE_WIN32_THREADS) && !defined(__APPLE__)
++#if !defined(USE_WIN32_THREADS) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+    pthread_setname_np(thread->id, name);
+ #endif
+ }
+diff --git a/desmume/src/mc.cpp b/desmume/src/mc.cpp
+index 2cd42737..6b1d8aa0 100644
+--- a/desmume/src/mc.cpp
++++ b/desmume/src/mc.cpp
+@@ -410,9 +410,11 @@ BackupDevice::BackupDevice()
+ 	reset();
+ }
+ 
++extern EMUFILE_MEMORY* savFile;
++
+ BackupDevice::~BackupDevice()
+ {
+-	delete fpMC;
++	if (fpMC != savFile) delete fpMC; // savFile is owned by wasm-port/main.cpp
+ 	fpMC = NULL;
+ }
+ 
+@@ -634,7 +636,7 @@ void BackupDevice::reset()
+ void BackupDevice::close_rom()
+ {
+ 	fpMC->fflush();
+-	delete fpMC;
++	if (fpMC != savFile) delete fpMC; // savFile is owned by wasm-port/main.cpp
+ 	fpMC = NULL;
+ }
+ 
+diff --git a/desmume/src/rasterize.cpp b/desmume/src/rasterize.cpp
+index 6bf210f4..85d10b03 100644
+--- a/desmume/src/rasterize.cpp
++++ b/desmume/src/rasterize.cpp
+@@ -199,11 +199,152 @@ static FORCEINLINE int Ceil28_4( fixed28_4 Value ) {
+ 	return ReturnValue;
+ }
+ 
++// Edge smoothing (the DS's anti-aliasing, DISP3DCNT bit 4), when the game asks for it and the player turns it on.
++// Each opaque pixel keeps how much of it its polygon covers (0-31; 31 = all) and which neighbour lies outside that
++// edge; after edge marking and fog, partly covered pixels blend with that neighbour. The DS blends with the pixel
++// underneath instead, but this rasterizer gives each pixel one polygon: across a silhouette the neighbour is what's
++// behind, and across a seam it's the next polygon, so seams stay seamless.
++// A hand-off from the scanline to _pixel (thread_local: per rasterizer thread). Horizontal edges get no coverage (they're exact at the DS's whole-pixel vertices anyway).
++static bool softRasterizerEdgeSmoothing = false;
++enum { AA_FULL = 31, AA_LEFT = 0 << 5, AA_RIGHT = 1 << 5, AA_UP = 2 << 5, AA_DOWN = 3 << 5 };
++static thread_local u8 aaPixelCode = AA_FULL; // per rasterizer thread (a threaded build has several)
++static u8 aaCode[GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT];
++static FragmentColor aaSource[GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT];
++
++static bool softRasterizerFxaa = false;
++static float softRasterizerFxaaStrength = 1.0f;
++
++// mode: 0 off, 1 the DS's own, 2 the DS's own plus fxaaBlend in every game; strength: fxaaBlend's, 0-100 percent.
++extern "C" void setEdgeSmoothing(int mode, int strength)
++{
++	softRasterizerEdgeSmoothing = (mode != 0);
++	softRasterizerFxaa = (mode == 2);
++	softRasterizerFxaaStrength = std::min(100, std::max(0, strength)) / 100.0f;
++	memset(aaCode, AA_FULL, sizeof(aaCode)); // nothing left over from before it was off
++}
++
++// Blends each partly covered pixel with its neighbour outside the edge, by coverage+1 of 32 as the DS does; colour
++// only over a drawn neighbour, alpha always (so an edge over the clear colour fades into the 2D layers behind).
++static void aaBlend(FragmentColor *fb, const size_t w, const size_t h)
++{
++	if (w != GPU_FRAMEBUFFER_NATIVE_WIDTH || h != GPU_FRAMEBUFFER_NATIVE_HEIGHT) return;
++	memcpy(aaSource, fb, sizeof(aaSource));
++	for (size_t y = 0; y < h; y++)
++	{
++		for (size_t x = 0; x < w; x++)
++		{
++			const size_t i = y * w + x;
++			const u8 code = aaCode[i];
++			if ((code & 31) == AA_FULL) continue;
++			aaCode[i] = AA_FULL;
++			size_t n;
++			switch (code & (3 << 5))
++			{
++				case AA_LEFT: if (x == 0) continue; n = i - 1; break;
++				case AA_RIGHT: if (x + 1 == w) continue; n = i + 1; break;
++				case AA_UP: if (y == 0) continue; n = i - w; break;
++				default: if (y + 1 == h) continue; n = i + w; break;
++			}
++			const u32 c = (code & 31) + 1, o = 32 - c;
++			const FragmentColor top = aaSource[i], bot = aaSource[n];
++			if (bot.a > 0)
++			{
++				fb[i].r = (top.r * c + bot.r * o) >> 5;
++				fb[i].g = (top.g * c + bot.g * o) >> 5;
++				fb[i].b = (top.b * c + bot.b * o) >> 5;
++			}
++			fb[i].a = (top.a * c + bot.a * o) >> 5;
++		}
++	}
++}
++
++// The "Smoother" choice: FXAA (Timothy Lottes' quality preset, on the CPU) over the 3D layer alone, so 2D text and
++// menus stay sharp. Where brightness steps sharply, it walks along the edge to find its ends and blends each pixel
++// with its neighbour across the edge by how far it sits from them, turning stairs into ramps. Brightness is
++// premultiplied by alpha, so a 3D edge over the 2D layers (alpha 0) counts as an edge and fades its alpha too.
++static float aaLuma[GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT];
++static void fxaaBlend(FragmentColor *fb, const int w, const int h)
++{
++	if (w != GPU_FRAMEBUFFER_NATIVE_WIDTH || h != GPU_FRAMEBUFFER_NATIVE_HEIGHT) return;
++	memcpy(aaSource, fb, sizeof(aaSource));
++	for (int i = 0; i < w * h; i++) // 6665 colour: r, g, b 0-63, a 0-31; luma 0-1
++	{
++		const FragmentColor c = aaSource[i];
++		aaLuma[i] = (c.r * 0.299f + c.g * 0.587f + c.b * 0.114f) * c.a / (63.0f * 31.0f);
++	}
++	#define L(x, y) aaLuma[(y) * w + (x)]
++	for (int y = 1; y < h - 1; y++)
++	{
++		for (int x = 1; x < w - 1; x++)
++		{
++			const float m = L(x, y), n = L(x, y - 1), s = L(x, y + 1), e = L(x + 1, y), wl = L(x - 1, y);
++			const float hi = std::max(m, std::max(std::max(n, s), std::max(e, wl)));
++			const float lo = std::min(m, std::min(std::min(n, s), std::min(e, wl)));
++			const float range = hi - lo;
++			if (range < std::max(0.0312f, hi * 0.125f)) continue;
++			const float nw = L(x - 1, y - 1), ne = L(x + 1, y - 1), sw = L(x - 1, y + 1), se = L(x + 1, y + 1);
++			const bool horz = fabsf(nw + sw - 2 * wl) + 2 * fabsf(n + s - 2 * m) + fabsf(ne + se - 2 * e) >=
++				fabsf(sw + se - 2 * s) + 2 * fabsf(wl + e - 2 * m) + fabsf(nw + ne - 2 * n);
++			// The side of the edge that steps hardest, as a pixel offset across it; then walk along it both ways.
++			const float l1 = horz ? n : wl, l2 = horz ? s : e;
++			const bool first = fabsf(l1 - m) >= fabsf(l2 - m);
++			const int sx = horz ? 0 : (first ? -1 : 1), sy = horz ? (first ? -1 : 1) : 0, ax = horz ? 1 : 0, ay = horz ? 0 : 1;
++			const float gradScaled = 0.25f * std::max(fabsf(l1 - m), fabsf(l2 - m));
++			const float localAvg = 0.5f * ((first ? l1 : l2) + m);
++			float end1 = 0, end2 = 0;
++			int d1 = 0, d2 = 0;
++			for (int k = 1; k <= 12; k++)
++			{
++				const int px = x - ax * k, py = y - ay * k;
++				if (px < 0 || py < 0 || px + sx < 0 || py + sy < 0 || px + sx >= w || py + sy >= h) break;
++				d1 = k;
++				end1 = 0.5f * (L(px, py) + L(px + sx, py + sy)) - localAvg;
++				if (fabsf(end1) >= gradScaled) break;
++			}
++			for (int k = 1; k <= 12; k++)
++			{
++				const int px = x + ax * k, py = y + ay * k;
++				if (px >= w || py >= h || px + sx < 0 || py + sy < 0 || px + sx >= w || py + sy >= h) break;
++				d2 = k;
++				end2 = 0.5f * (L(px, py) + L(px + sx, py + sy)) - localAvg;
++				if (fabsf(end2) >= gradScaled) break;
++			}
++			float offset = 0;
++			if (d1 + d2 > 0 && ((d1 < d2 ? end1 : end2) < 0) != (m < localAvg))
++				offset = 0.5f - (float)std::min(d1, d2) / (d1 + d2);
++			// Single-pixel specks get blended by how much they stand out from all eight neighbours.
++			const float sub = std::min(1.0f, fabsf((2 * (n + s + e + wl) + nw + ne + sw + se) / 12 - m) / range);
++			const float sub2 = (3 - 2 * sub) * sub * sub;
++			offset = std::max(offset, sub2 * sub2 * 0.75f) * softRasterizerFxaaStrength;
++			if (offset <= 0) continue;
++			const FragmentColor top = aaSource[y * w + x], bot = aaSource[(y + sy) * w + x + sx];
++			const float keep = 1 - offset;
++			FragmentColor &out = fb[y * w + x];
++			if (bot.a > 0 && top.a > 0)
++			{
++				out.r = (u8)(top.r * keep + bot.r * offset + 0.5f);
++				out.g = (u8)(top.g * keep + bot.g * offset + 0.5f);
++				out.b = (u8)(top.b * keep + bot.b * offset + 0.5f);
++			}
++			else if (top.a == 0)
++			{
++				out.r = bot.r; out.g = bot.g; out.b = bot.b; // a fading-in edge takes its colour from the shape
++			}
++			out.a = (u8)(top.a * keep + bot.a * offset + 0.5f);
++		}
++	}
++	#undef L
++}
++
+ struct edge_fx_fl {
+ 	edge_fx_fl() {}
+ 	edge_fx_fl(int Top, int Bottom, VERT** verts, bool& failure);
+ 	FORCEINLINE int Step();
+ 
++	// The edge's line in pixels, for edge smoothing's coverage.
++	float lineX, lineY, dxdy, dydx;
++	bool xMajor;
++
+ 	VERT** verts;
+ 	long X, XStep, Numerator, Denominator;			// DDA info for x
+ 	long ErrorTerm;
+@@ -240,6 +381,14 @@ struct edge_fx_fl {
+ 
+ FORCEINLINE edge_fx_fl::edge_fx_fl(int Top, int Bottom, VERT** verts, bool& failure) {
+ 	this->verts = verts;
++	lineX = verts[Top]->x / 16.0f;
++	lineY = verts[Top]->y / 16.0f;
++	{
++		const float ex = verts[Bottom]->x - verts[Top]->x, ey = verts[Bottom]->y - verts[Top]->y;
++		xMajor = fabsf(ex) > fabsf(ey);
++		dxdy = (ey != 0) ? ex / ey : 0;
++		dydx = (ex != 0) ? ey / ex : 0;
++	}
+ 	Y = Ceil28_4((fixed28_4)verts[Top]->y);
+ 	int YEnd = Ceil28_4((fixed28_4)verts[Bottom]->y);
+ 	Height = YEnd - Y;
+@@ -357,6 +506,8 @@ Render3DError RasterizerUnit<RENDERER>::_SetupTexture(const POLY &thePoly, size_
+ {
+ 	SoftRasterizerTexture *theTexture = (SoftRasterizerTexture *)this->_softRender->GetTextureByPolygonRenderIndex(polyRenderIndex);
+ 	this->_currentTexture = theTexture;
++	this->_texScaleU = (float)theTexture->GetRenderWidth()  / (float)theTexture->GetWidth();
++	this->_texScaleV = (float)theTexture->GetRenderHeight() / (float)theTexture->GetHeight();
+ 	
+ 	if (!theTexture->IsSamplingEnabled())
+ 	{
+@@ -371,17 +522,29 @@ Render3DError RasterizerUnit<RENDERER>::_SetupTexture(const POLY &thePoly, size_
+ 	return RENDER3DERROR_NOERR;
+ }
+ 
++static FORCEINLINE s32 texClamp(const s32 val, const s32 sizemask) { return (val < 0) ? 0 : (val > sizemask) ? sizemask : val; }
++static FORCEINLINE s32 texFlip(s32 val, const s32 size)
++{
++	val &= ((size<<1)-1);
++	return (val >= size) ? (size<<1)-val-1 : val;
++}
++
+ template<bool RENDERER>
+-FORCEINLINE FragmentColor RasterizerUnit<RENDERER>::_sample(const float u, const float v)
++FORCEINLINE FragmentColor RasterizerUnit<RENDERER>::_sample(const PixelCtx &c, const float u, const float v)
+ {
+ 	//finally, we can use floor here. but, it is slower than we want.
+ 	//the best solution is probably to wait until the pipeline is full of fixed point
+-	const float fu = u * (float)this->_currentTexture->GetRenderWidth()  / (float)this->_currentTexture->GetWidth();
+-	const float fv = v * (float)this->_currentTexture->GetRenderHeight() / (float)this->_currentTexture->GetHeight();
++	// The DS interpolates texture coordinates in sixteenths of a texel, so a pixel that maps exactly onto a texel's edge
++	// gets that texel; float error here lands just under it, and floor() takes the texel before. Pokemon Platinum's
++	// ground maps one texel per pixel, so curbs grew one-pixel notches wherever a row did that. A bias under 1/16
++	// absorbs the error without moving any coordinate the DS can represent into another texel.
++	static const float TEXEL_BIAS = 1.0f / 32.0f;
++	const float fu = (u + TEXEL_BIAS) * c.scaleU;
++	const float fv = (v + TEXEL_BIAS) * c.scaleV;
+ 	s32 iu = 0;
+ 	s32 iv = 0;
+ 	
+-	if (!this->_softRender->_enableFragmentSamplingHack)
++	if (!c.samplingHack)
+ 	{
+ 		iu = s32floor(fu);
+ 		iv = s32floor(fv);
+@@ -392,11 +555,12 @@ FORCEINLINE FragmentColor RasterizerUnit<RENDERER>::_sample(const float u, const
+ 		iv = this->_round_s(fv);
+ 	}
+ 	
+-	const u32 *textureData = this->_currentTexture->GetRenderData();
+-	this->_currentTexture->GetRenderSamplerCoordinates(this->_textureWrapMode, iu, iv);
++	// GetRenderSamplerCoordinates with the sizes in locals: bit 0/1 repeat S/T (bit 2/3 mirrored), else clamp.
++	if (c.wrap & 1) iu = (c.wrap & 4) ? texFlip(iu, c.texW) : (iu & c.texWMask); else iu = texClamp(iu, c.texWMask);
++	if (c.wrap & 2) iv = (c.wrap & 8) ? texFlip(iv, c.texH) : (iv & c.texHMask); else iv = texClamp(iv, c.texHMask);
+ 	
+ 	FragmentColor color;
+-	color.color = textureData[( iv << this->_currentTexture->GetRenderWidthShift() ) + iu];
++	color.color = c.texData[( iv << c.texShift ) + iu];
+ 	
+ 	return color;
+ }
+@@ -416,7 +580,7 @@ FORCEINLINE float RasterizerUnit<RENDERER>::_round_s(double val)
+ }
+ 
+ template<bool RENDERER> template<bool ISSHADOWPOLYGON>
+-FORCEINLINE void RasterizerUnit<RENDERER>::_shade(const PolygonMode polygonMode, const FragmentColor src, FragmentColor &dst, const float texCoordU, const float texCoordV)
++FORCEINLINE void RasterizerUnit<RENDERER>::_shade(const PixelCtx &c, const PolygonMode polygonMode, const FragmentColor src, FragmentColor &dst, const float texCoordU, const float texCoordV)
+ {
+ 	if (ISSHADOWPOLYGON)
+ 	{
+@@ -425,7 +589,7 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_shade(const PolygonMode polygonMode,
+ 	}
+ 	
+ 	static const FragmentColor colorWhite = MakeFragmentColor(0x3F, 0x3F, 0x3F, 0x1F);
+-	const FragmentColor mainTexColor = (this->_currentTexture->IsSamplingEnabled()) ? this->_sample(texCoordU, texCoordV) : colorWhite;
++	const FragmentColor mainTexColor = (c.sampling) ? this->_sample(c, texCoordU, texCoordV) : colorWhite;
+ 	
+ 	switch (polygonMode)
+ 	{
+@@ -450,7 +614,7 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_shade(const PolygonMode polygonMode,
+ 			
+ 		case POLYGON_MODE_DECAL:
+ 		{
+-			if (this->_currentTexture->IsSamplingEnabled())
++			if (c.sampling)
+ 			{
+ 				dst.r = decal_table[mainTexColor.a][mainTexColor.r][src.r];
+ 				dst.g = decal_table[mainTexColor.a][mainTexColor.g][src.g];
+@@ -500,19 +664,19 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_shade(const PolygonMode polygonMode,
+ }
+ 
+ template<bool RENDERER> template<bool ISFRONTFACING, bool ISSHADOWPOLYGON>
+-FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const POLYGON_ATTR polyAttr, const bool isTranslucent, const size_t fragmentIndex, FragmentColor &dstColor, float r, float g, float b, float invu, float invv, float z, float w)
++FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const PixelCtx &c, const POLYGON_ATTR polyAttr, const bool isTranslucent, const size_t fragmentIndex, FragmentColor &dstColor, float r, float g, float b, float invu, float invv, float z, float w)
+ {
+ 	FragmentColor newDstColor32;
+ 	FragmentColor shaderOutput;
+ 	bool isOpaquePixel;
+ 	
+-	u32 &dstAttributeDepth				= this->_softRender->_framebufferAttributes->depth[fragmentIndex];
+-	u8 &dstAttributeOpaquePolyID		= this->_softRender->_framebufferAttributes->opaquePolyID[fragmentIndex];
+-	u8 &dstAttributeTranslucentPolyID	= this->_softRender->_framebufferAttributes->translucentPolyID[fragmentIndex];
+-	u8 &dstAttributeStencil				= this->_softRender->_framebufferAttributes->stencil[fragmentIndex];
+-	u8 &dstAttributeIsFogged			= this->_softRender->_framebufferAttributes->isFogged[fragmentIndex];
+-	u8 &dstAttributeIsTranslucentPoly	= this->_softRender->_framebufferAttributes->isTranslucentPoly[fragmentIndex];
+-	u8 &dstAttributePolyFacing			= this->_softRender->_framebufferAttributes->polyFacing[fragmentIndex];
++	u32 &dstAttributeDepth				= c.depth[fragmentIndex];
++	u8 &dstAttributeOpaquePolyID		= c.opaquePolyID[fragmentIndex];
++	u8 &dstAttributeTranslucentPolyID	= c.translucentPolyID[fragmentIndex];
++	u8 &dstAttributeStencil				= c.stencil[fragmentIndex];
++	u8 &dstAttributeIsFogged			= c.isFogged[fragmentIndex];
++	u8 &dstAttributeIsTranslucentPoly	= c.isTranslucentPoly[fragmentIndex];
++	u8 &dstAttributePolyFacing			= c.polyFacing[fragmentIndex];
+ 	
+ 	// not sure about the w-buffer depth value: this value was chosen to make the skybox, castle window decals, and water level render correctly in SM64
+ 	//
+@@ -522,7 +686,7 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const POLYGON_ATTR polyAttr, c
+ 
+ 	// Note that an IEEE-754 single-precision float uses a 23-bit significand. Therefore, we will multiply the
+ 	// Z-depth by a 22-bit significand for safety.
+-	const u32 newDepth = (gfx3d.renderState.wbuffer) ? u32floor(w * 4096.0f) : u32floor(z * 4194303.0f) << 2;
++	const u32 newDepth = (c.wbuffer) ? u32floor(w * 4096.0f) : u32floor(z * 4194303.0f) << 2;
+ 	
+ 	// run the depth test
+ 	bool depthFail = false;
+@@ -612,11 +776,11 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const POLYGON_ATTR polyAttr, c
+ 									  polyAttr.Alpha);
+ 	
+ 	//pixel shader
+-	this->_shade<ISSHADOWPOLYGON>((PolygonMode)polyAttr.Mode, newDstColor32, shaderOutput, invu * w, invv * w);
++	this->_shade<ISSHADOWPOLYGON>(c, (PolygonMode)polyAttr.Mode, newDstColor32, shaderOutput, invu * w, invv * w);
+ 	
+ 	// handle alpha test
+ 	if ( shaderOutput.a == 0 ||
+-		(this->_softRender->currentRenderState->enableAlphaTest && shaderOutput.a < this->_softRender->currentRenderState->alphaTestRef) )
++		(c.alphaTest && shaderOutput.a < c.alphaRef) )
+ 	{
+ 		return;
+ 	}
+@@ -629,6 +793,7 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const POLYGON_ATTR polyAttr, c
+ 		dstAttributeIsTranslucentPoly = isTranslucent;
+ 		dstAttributeIsFogged = polyAttr.Fog_Enable;
+ 		dstColor = shaderOutput;
++		if (softRasterizerEdgeSmoothing && fragmentIndex < sizeof(aaCode)) aaCode[fragmentIndex] = aaPixelCode;
+ 	}
+ 	else
+ 	{
+@@ -654,9 +819,36 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_pixel(const POLYGON_ATTR polyAttr, c
+ 		dstAttributeDepth = newDepth;
+ }
+ 
++// How much of pixel (x, y), the square from its corner (x, y), lies inside edge e (a left or right edge), if less than
++// cov so far; and on which side the neighbour outside it is.
++static FORCEINLINE void aaEdgeCoverage(const edge_fx_fl *e, const bool left, const int x, const int y, float &cov, u8 &dir)
++{
++	float c;
++	u8 d;
++	if (!e->xMajor)
++	{
++		const float xe = e->lineX + ((float)y + 0.5f - e->lineY) * e->dxdy;
++		c = (left) ? (float)(x + 1) - xe : xe - (float)x;
++		d = (left) ? AA_LEFT : AA_RIGHT;
++	}
++	else
++	{
++		// A left edge running down-right, or a right edge running down-left, has the polygon above it.
++		const float ye = e->lineY + ((float)x + 0.5f - e->lineX) * e->dydx;
++		const bool above = (left == (e->dxdy > 0));
++		c = (above) ? ye - (float)y : (float)(y + 1) - ye;
++		d = (above) ? AA_DOWN : AA_UP;
++	}
++	if (c < cov)
++	{
++		cov = c;
++		dir = d;
++	}
++}
++
+ //draws a single scanline
+ template<bool RENDERER> template<bool ISFRONTFACING, bool ISSHADOWPOLYGON, bool USELINEHACK>
+-FORCEINLINE void RasterizerUnit<RENDERER>::_drawscanline(const POLYGON_ATTR polyAttr, const bool isTranslucent, FragmentColor *dstColor, const size_t framebufferWidth, const size_t framebufferHeight, edge_fx_fl *pLeft, edge_fx_fl *pRight)
++FORCEINLINE void RasterizerUnit<RENDERER>::_drawscanline(const PixelCtx &c, const POLYGON_ATTR polyAttr, const bool isTranslucent, FragmentColor *dstColor, const size_t framebufferWidth, const size_t framebufferHeight, edge_fx_fl *pLeft, edge_fx_fl *pRight)
+ {
+ 	const int XStart = pLeft->X;
+ 	int width = pRight->X - XStart;
+@@ -756,9 +948,21 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_drawscanline(const POLYGON_ATTR poly
+ 		width = framebufferWidth - x;
+ 	}
+ 	
++	const bool smooth = softRasterizerEdgeSmoothing && !USELINEHACK && !ISSHADOWPOLYGON &&
++		framebufferWidth == GPU_FRAMEBUFFER_NATIVE_WIDTH && this->_softRender->currentRenderState->enableAntialiasing;
++	aaPixelCode = AA_FULL;
++
+ 	while (width-- > 0)
+ 	{
+-		this->_pixel<ISFRONTFACING, ISSHADOWPOLYGON>(polyAttr, isTranslucent, adr, dstColor[adr], color[0], color[1], color[2], coord[0], coord[1], coord[2], 1.0f/coord[3]);
++		if (smooth)
++		{
++			float cov = 1.0f;
++			u8 dir = AA_LEFT;
++			aaEdgeCoverage(pLeft, true, x, pLeft->Y, cov, dir);
++			aaEdgeCoverage(pRight, false, x, pLeft->Y, cov, dir);
++			aaPixelCode = (cov >= 1.0f) ? AA_FULL : dir | (u8)(max(0.0f, cov) * 31.0f);
++		}
++		this->_pixel<ISFRONTFACING, ISSHADOWPOLYGON>(c, polyAttr, isTranslucent, adr, dstColor[adr], color[0], color[1], color[2], coord[0], coord[1], coord[2], 1.0f/coord[3]);
+ 		adr++;
+ 		x++;
+ 
+@@ -904,6 +1108,7 @@ FORCEINLINE void RasterizerUnit<RENDERER>::_pixel_SSE2(const POLYGON_ATTR polyAt
+ 		dstAttributeIsTranslucentPoly = isTranslucent;
+ 		dstAttributeIsFogged = polyAttr.Fog_Enable;
+ 		dstColor = shaderOutput;
++		if (softRasterizerEdgeSmoothing && fragmentIndex < sizeof(aaCode)) aaCode[fragmentIndex] = aaPixelCode;
+ 	}
+ 	else
+ 	{
+@@ -1030,6 +1235,33 @@ void RasterizerUnit<RENDERER>::_runscanlines(const POLYGON_ATTR polyAttr, const
+ {
+ 	//oh lord, hack city for edge drawing
+ 
++	PixelCtx c;
++	{
++		const FragmentAttributesBuffer *fa = this->_softRender->_framebufferAttributes;
++		SoftRasterizerTexture *tex = this->_currentTexture;
++		c.depth = fa->depth;
++		c.opaquePolyID = fa->opaquePolyID;
++		c.translucentPolyID = fa->translucentPolyID;
++		c.stencil = fa->stencil;
++		c.isFogged = fa->isFogged;
++		c.isTranslucentPoly = fa->isTranslucentPoly;
++		c.polyFacing = fa->polyFacing;
++		c.texData = tex->GetRenderData();
++		c.texShift = tex->GetRenderWidthShift();
++		c.texW = tex->GetRenderWidth();
++		c.texH = tex->GetRenderHeight();
++		c.texWMask = tex->GetRenderWidthMask();
++		c.texHMask = tex->GetRenderHeightMask();
++		c.scaleU = this->_texScaleU;
++		c.scaleV = this->_texScaleV;
++		c.wrap = this->_textureWrapMode;
++		c.sampling = tex->IsSamplingEnabled();
++		c.samplingHack = this->_softRender->_enableFragmentSamplingHack;
++		c.wbuffer = gfx3d.renderState.wbuffer;
++		c.alphaTest = this->_softRender->currentRenderState->enableAlphaTest;
++		c.alphaRef = this->_softRender->currentRenderState->alphaTestRef;
++	}
++
+ 	//do not overstep either of the edges
+ 	int Height = min(left->Height,right->Height);
+ 	bool first = true;
+@@ -1043,7 +1275,7 @@ void RasterizerUnit<RENDERER>::_runscanlines(const POLYGON_ATTR polyAttr, const
+ #ifdef ENABLE_SSE2
+ 			this->_drawscanline_SSE2<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
+ #else
+-			this->_drawscanline<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
++			this->_drawscanline<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(c, polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
+ #endif
+ 		}
+ 	}
+@@ -1056,7 +1288,7 @@ void RasterizerUnit<RENDERER>::_runscanlines(const POLYGON_ATTR polyAttr, const
+ #ifdef ENABLE_SSE2
+ 			this->_drawscanline_SSE2<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
+ #else
+-			this->_drawscanline<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
++			this->_drawscanline<ISFRONTFACING, ISSHADOWPOLYGON, USELINEHACK>(c, polyAttr, isTranslucent, dstColor, framebufferWidth, framebufferHeight, left, right);
+ #endif
+ 		}
+ 		
+@@ -1740,16 +1972,15 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
+ 	_HACK_viewer_rasterizerUnit.SetSLI(0, _framebufferHeight, false);
+ 	
+ 	const size_t coreCount = CommonSettings.num_cores;
+-	//_threadCount = coreCount;
+-	
+-	if (_threadCount > SOFTRASTERIZER_MAX_THREADS)
+-	{
+-		//	_threadCount = SOFTRASTERIZER_MAX_THREADS;
+-	}
++#ifdef __EMSCRIPTEN_PTHREADS__
++	// linkcable.app's threaded build: the rasterizer's threads, as desktop DeSmuME runs it
++	_threadCount = coreCount;
++	if (_threadCount > SOFTRASTERIZER_MAX_THREADS) _threadCount = SOFTRASTERIZER_MAX_THREADS;
++	if (_threadCount < 2) _threadCount = 0;
++#endif
+ 	
+-	if (true) //(_threadCount < 2)
++	if (_threadCount == 0)
+ 	{
+-		//_threadCount = 0;
+ 		
+ 		_nativeLinesPerThread = GPU_FRAMEBUFFER_NATIVE_HEIGHT;
+ 		_nativePixelsPerThread = GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT;
+@@ -1803,8 +2034,8 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
+ 			//_task[i].start(false, 43);
+ #else
+ 			char name[16];
+-			snprintf(name, 16, "rasterizer %d", i);
+-			//_task[i].start(false, 0, name);
++			snprintf(name, 16, "rasterizer %d", (int)i);
++			_task[i].start(false, 0, name);
+ #endif
+ 		}
+ 	}
+@@ -2179,13 +2410,23 @@ void SoftRasterizerRenderer::_UpdateFogTable(const u8 *fogDensityTable)
+ 
+ Render3DError SoftRasterizerRenderer::RenderEdgeMarkingAndFog(const SoftRasterizerPostProcessParams &param)
+ {
+-	for (size_t i = param.startLine * this->_framebufferWidth, y = param.startLine; y < param.endLine; y++)
++	// Buffers, sizes and the fog colour in locals: the colour writes below would otherwise reload each for every pixel.
++	const u32 *const depthBuf = this->_framebufferAttributes->depth;
++	const u8 *const polyIDBuf = this->_framebufferAttributes->opaquePolyID;
++	const u8 *const translucentBuf = this->_framebufferAttributes->isTranslucentPoly;
++	const u8 *const foggedBuf = this->_framebufferAttributes->isFogged;
++	FragmentColor *const colorBuf = this->_framebufferColor;
++	const size_t fbW = this->_framebufferWidth, fbH = this->_framebufferHeight;
++	FragmentColor fogColor;
++	fogColor.color = COLOR555TO6665( param.fogColor & 0x7FFF, (param.fogColor>>16) & 0x1F );
++	
++	for (size_t i = param.startLine * fbW, y = param.startLine; y < param.endLine; y++)
+ 	{
+-		for (size_t x = 0; x < this->_framebufferWidth; x++, i++)
++		for (size_t x = 0; x < fbW; x++, i++)
+ 		{
+-			FragmentColor &dstColor = this->_framebufferColor[i];
+-			const u32 depth = this->_framebufferAttributes->depth[i];
+-			const u8 polyID = this->_framebufferAttributes->opaquePolyID[i];
++			FragmentColor &dstColor = colorBuf[i];
++			const u32 depth = depthBuf[i];
++			const u8 polyID = polyIDBuf[i];
+ 			
+ 			if (param.enableEdgeMarking)
+ 			{
+@@ -2194,43 +2435,43 @@ Render3DError SoftRasterizerRenderer::RenderEdgeMarkingAndFog(const SoftRasteriz
+ 				// - the level-start intro gets a pseudo-antialiasing effect around the silhouette,
+ 				// - the character edges in-level are clearly transparent, and also show well through shield powerups.
+ 				
+-				if (!this->_edgeMarkDisabled[polyID>>3] && this->_framebufferAttributes->isTranslucentPoly[i] == 0)
++				if (!this->_edgeMarkDisabled[polyID>>3] && translucentBuf[i] == 0)
+ 				{
+ 					const bool isEdgeMarkingClearValues = ((polyID != this->_clearAttributes.opaquePolyID) && (depth < this->_clearAttributes.depth));
+ 					
+-					const bool right = (x >= this->_framebufferWidth-1)  ? isEdgeMarkingClearValues : ((polyID != this->_framebufferAttributes->opaquePolyID[i+1])                       && (depth >= this->_framebufferAttributes->depth[i+1]));
+-					const bool down  = (y >= this->_framebufferHeight-1) ? isEdgeMarkingClearValues : ((polyID != this->_framebufferAttributes->opaquePolyID[i+this->_framebufferWidth]) && (depth >= this->_framebufferAttributes->depth[i+this->_framebufferWidth]));
+-					const bool left  = (x < 1)                           ? isEdgeMarkingClearValues : ((polyID != this->_framebufferAttributes->opaquePolyID[i-1])                       && (depth >= this->_framebufferAttributes->depth[i-1]));
+-					const bool up    = (y < 1)                           ? isEdgeMarkingClearValues : ((polyID != this->_framebufferAttributes->opaquePolyID[i-this->_framebufferWidth]) && (depth >= this->_framebufferAttributes->depth[i-this->_framebufferWidth]));
++					const bool right = (x >= fbW-1)  ? isEdgeMarkingClearValues : ((polyID != polyIDBuf[i+1])                       && (depth >= depthBuf[i+1]));
++					const bool down  = (y >= fbH-1) ? isEdgeMarkingClearValues : ((polyID != polyIDBuf[i+fbW]) && (depth >= depthBuf[i+fbW]));
++					const bool left  = (x < 1)                           ? isEdgeMarkingClearValues : ((polyID != polyIDBuf[i-1])                       && (depth >= depthBuf[i-1]));
++					const bool up    = (y < 1)                           ? isEdgeMarkingClearValues : ((polyID != polyIDBuf[i-fbW]) && (depth >= depthBuf[i-fbW]));
+ 					
+-					FragmentColor edgeMarkColor = this->_edgeMarkTable[this->_framebufferAttributes->opaquePolyID[i] >> 3];
++					FragmentColor edgeMarkColor = this->_edgeMarkTable[polyIDBuf[i] >> 3];
+ 					
+ 					if (right)
+ 					{
+-						if (x < this->_framebufferWidth - 1)
++						if (x < fbW - 1)
+ 						{
+-							edgeMarkColor = this->_edgeMarkTable[this->_framebufferAttributes->opaquePolyID[i+1] >> 3];
++							edgeMarkColor = this->_edgeMarkTable[polyIDBuf[i+1] >> 3];
+ 						}
+ 					}
+ 					else if (down)
+ 					{
+-						if (y < this->_framebufferHeight - 1)
++						if (y < fbH - 1)
+ 						{
+-							edgeMarkColor = this->_edgeMarkTable[this->_framebufferAttributes->opaquePolyID[i+this->_framebufferWidth] >> 3];
++							edgeMarkColor = this->_edgeMarkTable[polyIDBuf[i+fbW] >> 3];
+ 						}
+ 					}
+ 					else if (left)
+ 					{
+ 						if (x > 0)
+ 						{
+-							edgeMarkColor = this->_edgeMarkTable[this->_framebufferAttributes->opaquePolyID[i-1] >> 3];
++							edgeMarkColor = this->_edgeMarkTable[polyIDBuf[i-1] >> 3];
+ 						}
+ 					}
+ 					else if (up)
+ 					{
+ 						if (y > 0)
+ 						{
+-							edgeMarkColor = this->_edgeMarkTable[this->_framebufferAttributes->opaquePolyID[i-this->_framebufferWidth] >> 3];
++							edgeMarkColor = this->_edgeMarkTable[polyIDBuf[i-fbW] >> 3];
+ 						}
+ 					}
+ 					
+@@ -2243,12 +2484,9 @@ Render3DError SoftRasterizerRenderer::RenderEdgeMarkingAndFog(const SoftRasteriz
+ 			
+ 			if (param.enableFog)
+ 			{
+-				FragmentColor fogColor;
+-				fogColor.color = COLOR555TO6665( param.fogColor & 0x7FFF, (param.fogColor>>16) & 0x1F );
+-				
+ 				const size_t fogIndex = depth >> 9;
+ 				assert(fogIndex < 32768);
+-				const u8 fog = (this->_framebufferAttributes->isFogged[i] != 0) ? this->_fogTable[fogIndex] : 0;
++				const u8 fog = (foggedBuf[i] != 0) ? this->_fogTable[fogIndex] : 0;
+ 				
+ 				if (!param.fogAlphaOnly)
+ 				{
+@@ -2318,11 +2556,18 @@ Render3DError SoftRasterizerRenderer::ClearUsingImage(const u16 *__restrict colo
+ 
+ void SoftRasterizerRenderer::ClearUsingValues_Execute(const size_t startPixel, const size_t endPixel)
+ {
+-	for (size_t i = startPixel; i < endPixel; i++)
+-	{
+-		this->_framebufferColor[i] = this->_clearColor6665;
+-		this->_framebufferAttributes->SetAtIndex(i, this->_clearAttributes);
+-	}
++	// One buffer at a time: each holds one value (pixel by pixel, every store reloaded all eight pointers).
++	const size_t n = endPixel - startPixel;
++	const FragmentAttributes &a = this->_clearAttributes;
++	FragmentAttributesBuffer *fa = this->_framebufferAttributes;
++	std::fill_n(this->_framebufferColor + startPixel, n, this->_clearColor6665);
++	std::fill_n(fa->depth + startPixel, n, a.depth);
++	memset(fa->opaquePolyID + startPixel, a.opaquePolyID, n);
++	memset(fa->translucentPolyID + startPixel, a.translucentPolyID, n);
++	memset(fa->stencil + startPixel, a.stencil, n);
++	memset(fa->isFogged + startPixel, a.isFogged, n);
++	memset(fa->isTranslucentPoly + startPixel, a.isTranslucentPoly, n);
++	memset(fa->polyFacing + startPixel, a.polyFacing, n);
+ }
+ 
+ Render3DError SoftRasterizerRenderer::ClearUsingValues(const FragmentColor &clearColor6665, const FragmentAttributes &clearAttributes)
+@@ -2369,11 +2614,66 @@ Render3DError SoftRasterizerRenderer::Reset()
+ 	return RENDER3DERROR_NOERR;
+ }
+ 
++// linkcable.app: our 3D fixes, after the geometry and around the post-processing, threaded or not
++void SoftRasterizerRenderer::_FillCracks()
++{
++	// Fill one-pixel cracks no polygon covered with the pixel beside them: T-junctions in Pokemon Platinum's map
++	// leave them under this rasterizer's exact fill rule, where the DS's own covers them.
++	// shortcut: a deliberate one-pixel hole (under edge marking, a one-pixel-wide slit) inside drawn pixels is
++	// filled too; port upstream's fixed-point SoftRasterizer if a game shows one.
++	if (!this->currentRenderState->enableClearImage)
++	{
++		// The buffers in locals: a filled crack's stores would otherwise make every pixel reload them.
++		const FragmentAttributesBuffer &fa = *this->_framebufferAttributes;
++		u32 *const depth = fa.depth;
++		u8 *const opaquePolyID = fa.opaquePolyID, *const translucentPolyID = fa.translucentPolyID, *const isFogged = fa.isFogged;
++		u8 *const isTranslucentPoly = fa.isTranslucentPoly, *const polyFacing = fa.polyFacing;
++		FragmentColor *const color = this->_framebufferColor;
++		const bool edgeMark = this->_enableEdgeMark;
++		const size_t w = this->_framebufferWidth, h = this->_framebufferHeight;
++		const u32 clearDepth = this->_clearAttributes.depth;
++		const u32 clearColor = this->_clearColor6665.color;
++		for (size_t y = 1; y + 1 < h; y++)
++		{
++			for (size_t i = y * w + 1; i < (y + 1) * w - 1; i++)
++			{
++				if (depth[i] != clearDepth || color[i].color != clearColor) continue;
++				// All four sides drawn: a sprite's own one-pixel gaps over the clear colour stay open. Under edge marking
++				// (Platinum's field; its battles and menus turn it off) a crack can run several pixels long, so two
++				// opposite sides are enough.
++				const bool l = depth[i-1] != clearDepth, r = depth[i+1] != clearDepth;
++				const bool u = depth[i-w] != clearDepth, d = depth[i+w] != clearDepth;
++				size_t from;
++				if (l && r && ((u && d) || edgeMark)) from = i - 1;
++				else if (u && d && edgeMark) from = i - w;
++				else continue;
++				color[i] = color[from];
++				depth[i] = depth[from];
++				opaquePolyID[i] = opaquePolyID[from];
++				translucentPolyID[i] = translucentPolyID[from];
++				isFogged[i] = isFogged[from];
++				isTranslucentPoly[i] = isTranslucentPoly[from];
++				polyFacing[i] = polyFacing[from];
++			}
++		}
++	}
++}
++
++void SoftRasterizerRenderer::_SmoothEdges()
++{
++	if (softRasterizerEdgeSmoothing && this->currentRenderState->enableAntialiasing)
++		aaBlend(this->_framebufferColor, this->_framebufferWidth, this->_framebufferHeight);
++	if (softRasterizerFxaa)
++		fxaaBlend(this->_framebufferColor, (int)this->_framebufferWidth, (int)this->_framebufferHeight);
++}
++
+ Render3DError SoftRasterizerRenderer::EndRender()
+ {
+ 	// If we're not multithreaded, then just do the post-processing steps now.
+ 	if (!this->_renderGeometryNeedsFinish)
+ 	{
++		this->_FillCracks();
++		
+ 		if (this->_enableEdgeMark || this->_enableFog)
+ 		{
+ 			this->_threadPostprocessParam[0].enableEdgeMarking = this->_enableEdgeMark;
+@@ -2383,8 +2683,10 @@ Render3DError SoftRasterizerRenderer::EndRender()
+ 			
+ 			this->RenderEdgeMarkingAndFog(this->_threadPostprocessParam[0]);
+ 		}
++
++		this->_SmoothEdges();
+ 	}
+-	
++
+ 	return RENDER3DERROR_NOERR;
+ }
+ 
+@@ -2406,6 +2708,7 @@ Render3DError SoftRasterizerRenderer::RenderFinish()
+ 		
+ 		// Now that geometry rendering is finished on all threads, check the texture cache.
+ 		texCache.Evict();
++		this->_FillCracks(); // linkcable.app: as EndRender does when not threaded
+ 		
+ 		// Do multithreaded post-processing.
+ 		if (this->_enableEdgeMark || this->_enableFog)
+@@ -2426,6 +2729,7 @@ Render3DError SoftRasterizerRenderer::RenderFinish()
+ 				this->_task[i].finish();
+ 			}
+ 		}
++		this->_SmoothEdges();
+ 	}
+ 	
+ 	this->_renderNeedsFlushMain = true;
+diff --git a/desmume/src/rasterize.h b/desmume/src/rasterize.h
+index 929cdc29..37aacbd7 100644
+--- a/desmume/src/rasterize.h
++++ b/desmume/src/rasterize.h
+@@ -25,7 +25,11 @@
+ #include <emmintrin.h>
+ #endif
+ 
++#ifdef __EMSCRIPTEN_PTHREADS__
++#define SOFTRASTERIZER_MAX_THREADS 4 // linkcable.app: the threaded build
++#else
+ #define SOFTRASTERIZER_MAX_THREADS 1
++#endif
+ 
+ extern GPU3DInterface gpu3DRasterize;
+ 
+@@ -109,14 +113,31 @@ protected:
+ 	const VERT *_verts[MAX_CLIPPED_VERTS];
+ 	size_t _polynum;
+ 	u8 _textureWrapMode;
++	// The current texture's render size over its size, worked out once per texture (_sample used to divide twice a pixel).
++	float _texScaleU;
++	float _texScaleV;
++	
++	// What a polygon's pixels read that doesn't change while it draws, held in locals: the pixel loop's byte stores
++	// otherwise make the compiler reload each one through its pointers for every pixel.
++	struct PixelCtx
++	{
++		u32 *depth;
++		u8 *opaquePolyID, *translucentPolyID, *stencil, *isFogged, *isTranslucentPoly, *polyFacing;
++		const u32 *texData;
++		u32 texShift;
++		s32 texW, texH, texWMask, texHMask;
++		float scaleU, scaleV;
++		u8 wrap, alphaRef;
++		bool sampling, samplingHack, wbuffer, alphaTest;
++	};
+ 	
+ 	Render3DError _SetupTexture(const POLY &thePoly, size_t polyRenderIndex);
+-	FORCEINLINE FragmentColor _sample(const float u, const float v);
++	FORCEINLINE FragmentColor _sample(const PixelCtx &c, const float u, const float v);
+ 	FORCEINLINE float _round_s(double val);
+ 	
+-	template<bool ISSHADOWPOLYGON> FORCEINLINE void _shade(const PolygonMode polygonMode, const FragmentColor src, FragmentColor &dst, const float texCoordU, const float texCoordV);
+-	template<bool ISFRONTFACING, bool ISSHADOWPOLYGON> FORCEINLINE void _pixel(const POLYGON_ATTR polyAttr, const bool isTranslucent, const size_t fragmentIndex, FragmentColor &dstColor, float r, float g, float b, float invu, float invv, float z, float w);
+-	template<bool ISFRONTFACING, bool ISSHADOWPOLYGON, bool USELINEHACK> FORCEINLINE void _drawscanline(const POLYGON_ATTR polyAttr, const bool isTranslucent, FragmentColor *dstColor, const size_t framebufferWidth, const size_t framebufferHeight, edge_fx_fl *pLeft, edge_fx_fl *pRight);
++	template<bool ISSHADOWPOLYGON> FORCEINLINE void _shade(const PixelCtx &c, const PolygonMode polygonMode, const FragmentColor src, FragmentColor &dst, const float texCoordU, const float texCoordV);
++	template<bool ISFRONTFACING, bool ISSHADOWPOLYGON> FORCEINLINE void _pixel(const PixelCtx &c, const POLYGON_ATTR polyAttr, const bool isTranslucent, const size_t fragmentIndex, FragmentColor &dstColor, float r, float g, float b, float invu, float invv, float z, float w);
++	template<bool ISFRONTFACING, bool ISSHADOWPOLYGON, bool USELINEHACK> FORCEINLINE void _drawscanline(const PixelCtx &c, const POLYGON_ATTR polyAttr, const bool isTranslucent, FragmentColor *dstColor, const size_t framebufferWidth, const size_t framebufferHeight, edge_fx_fl *pLeft, edge_fx_fl *pRight);
+ 	template<bool SLI, bool ISFRONTFACING, bool ISSHADOWPOLYGON, bool USELINEHACK> void _runscanlines(const POLYGON_ATTR polyAttr, const bool isTranslucent, FragmentColor *dstColor, const size_t framebufferWidth, const size_t framebufferHeight, const bool isHorizontal, edge_fx_fl *left, edge_fx_fl *right);
+ 	
+ #ifdef ENABLE_SSE2
+@@ -155,7 +176,9 @@ protected:
+ 	RasterizerUnit<true> _rasterizerUnit[SOFTRASTERIZER_MAX_THREADS];
+ 	RasterizerUnit<false> _HACK_viewer_rasterizerUnit;
+ 	
+-	const size_t _threadCount = 0;
++	size_t _threadCount = 0; // linkcable.app: set in a threaded build (rasterize.cpp)
++	void _FillCracks(); // linkcable.app: one-pixel cracks filled
++	void _SmoothEdges(); // linkcable.app: edge smoothing (the DS's, FXAA)
+ 	size_t _nativeLinesPerThread;
+ 	size_t _nativePixelsPerThread;
+ 	size_t _customLinesPerThread;
+diff --git a/desmume/src/slot1.cpp b/desmume/src/slot1.cpp
+index 50e8bd1c..3e8f526b 100644
+--- a/desmume/src/slot1.cpp
++++ b/desmume/src/slot1.cpp
+@@ -176,7 +176,7 @@ bool slot1_getTypeByID(u8 ID, NDS_SLOT1_TYPE &type)
+ {
+ 	for (u8 i = 0; i < NDS_SLOT1_COUNT; i++)
+ 	{
+-		if (slot1_List[i]->info()->id() == ID)
++		if (slot1_List[i] && slot1_List[i]->info()->id() == ID) // the fork leaves R4 and DEBUG unconstructed
+ 		{
+ 			type = (NDS_SLOT1_TYPE)i;
+ 			return true;
+diff --git a/desmume/src/slot2.cpp b/desmume/src/slot2.cpp
+index 9118aaf6..2937443a 100644
+--- a/desmume/src/slot2.cpp
++++ b/desmume/src/slot2.cpp
+@@ -179,7 +179,7 @@ bool slot2_getTypeByID(u8 ID, NDS_SLOT2_TYPE &type)
+ {
+ 	for (u8 i = 0; i < NDS_SLOT2_COUNT; i++)
+ 	{
+-		if (slot2_List[i]->info()->id() == ID)
++		if (slot2_List[i] && slot2_List[i]->info()->id() == ID) // skip unconstructed devices
+ 		{
+ 			type = (NDS_SLOT2_TYPE)i;
+ 			return true;
+diff --git a/desmume/src/utils/task.h b/desmume/src/utils/task.h
+index 1f8f3b5b..2b588922 100644
+--- a/desmume/src/utils/task.h
++++ b/desmume/src/utils/task.h
+@@ -18,6 +18,23 @@
+ #ifndef _TASK_H_
+ #define _TASK_H_
+ 
++#ifdef __EMSCRIPTEN_PTHREADS__
++// A threaded build (linkcable.app: the 3D rasterizer's threads): DeSmuME's own Task, utils/task.cpp
++class Task
++{
++public:
++	Task();
++	~Task();
++	typedef void * (*TWork)(void *);
++	void start(bool spinlock);
++	void start(bool spinlock, int threadPriority, const char *name = nullptr);
++	void execute(const TWork &work, void* param);
++	void* finish();
++	void shutdown();
++	class Impl;
++	Impl *impl;
++};
++#else
+ //Sort of like a single-thread thread pool.
+ //You hand it a worker function and then call finish() to synch with its completion
+ class Task
+@@ -61,4 +78,6 @@ public:
+ 
+ };
+ 
++#endif // __EMSCRIPTEN_PTHREADS__
++
+ #endif
+diff --git a/desmume/wasm-port/main.cpp b/desmume/wasm-port/main.cpp
+index 44f22c80..431a936a 100644
+--- a/desmume/wasm-port/main.cpp
++++ b/desmume/wasm-port/main.cpp
+@@ -132,6 +132,12 @@ void setSampleRate(int r) {
+ int main() {
+   srand(time(NULL));
+ 
++  CommonSettings.use_jit = true; // arm_jit_wasm.cpp; emuSetOpt(1, 0) turns it off
++#ifdef __EMSCRIPTEN_PTHREADS__
++  // the 3D rasterizer's threads: the device's cores but the one running the emulator, at most 4 (none below 2)
++  CommonSettings.num_cores = EM_ASM_INT({ return (globalThis.navigator && navigator.hardwareConcurrency) || 2; }) - 1;
++  if (CommonSettings.num_cores > 4) CommonSettings.num_cores = 4;
++#endif
+   NDS_Init();
+   SPU_ChangeSoundCore(1, 16384);
+ 
+@@ -221,6 +227,7 @@ int savUpdateChangeFlag() {
+ }
+ 
+ int runFrame(int shouldDraw, u32 keys, int touched, u32 touchX, u32 touchY) {
++  arm_jit_verify(); // the page may have written code into main RAM since the last frame
+ 
+   if (!shouldDraw) {
+     NDS_SkipNextFrame();
+@@ -349,6 +356,15 @@ int emuSetOpt(int k, int v) {
+     if (k == 0) {
+       CommonSettings.fwConfig.language = v;
+     }
++    if (k == 1 && CommonSettings.use_jit != !!v) { // the JIT on or off
++      if (!v) arm_jit_sync(); // the interpreter wants the current instruction prefetched
++      CommonSettings.use_jit = !!v;
++      arm_jit_reset(CommonSettings.use_jit);
++    }
++    if (k == 2 && v > 0) { // the JIT's longest block, in instructions
++      CommonSettings.jit_max_block_size = v;
++      arm_jit_reset(CommonSettings.use_jit);
++    }
+     return 0;
+ }
+ }

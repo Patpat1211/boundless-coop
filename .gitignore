@@ -1,0 +1,15 @@
+# Never commit copyrighted ROMs or personal save/state files
+*.nds
+*.sav
+*.dsv
+*.dst
+*.bak
+
+# Runtime & generated build/test outputs
+node_modules/
+runtime/
+artifacts/
+ios-app/build/
+ios-app/Payload/
+ios-app/*.ipa
+ios-app/WebBundle/

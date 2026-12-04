@@ -1,0 +1,74 @@
+name: Build Boundless Co-op iOS IPA (AltServer / SideStore)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assemble embedded offline WebBundle (UI + GPL-2.0 DeSmuME WASM JIT + BPS patch)
+        run: |
+          rm -rf ios-app/WebBundle
+          mkdir -p ios-app/WebBundle/core ios-app/WebBundle/patches
+          cp -R app/public/* ios-app/WebBundle/
+          cp src/core/desmume/nds.js ios-app/WebBundle/core/nds.js
+          cp src/core/desmume/nds.wasm ios-app/WebBundle/core/nds.wasm
+          cp -R src/core/desmume/source ios-app/WebBundle/core/source
+          if [ -f patches/boundless-black-2-v1.0.8-coop.bps ]; then
+            cp patches/boundless-black-2-v1.0.8-coop.bps ios-app/WebBundle/patches/
+          fi
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd ios-app
+          xcodegen generate
+
+      - name: Compile ARM64 iOS App & Package Unsigned IPA for AltServer
+        run: |
+          cd ios-app
+          xcodebuild -project BoundlessCoop.xcodeproj \
+            -scheme BoundlessCoop \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+          rm -rf Payload BoundlessCoop-iOS-AltServer.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/BoundlessCoop.app Payload/
+          # Ensure AppIcon files sit in root of .app bundle for AltServer icon parser
+          cp -f Resources/AppIcon60x60@2x.png Payload/BoundlessCoop.app/ || true
+          cp -f Resources/AppIcon60x60@3x.png Payload/BoundlessCoop.app/ || true
+          ditto -c -k --sequesterRsrc --keepParent Payload BoundlessCoop-iOS-AltServer.ipa
+          ls -lh BoundlessCoop-iOS-AltServer.ipa
+
+      - name: Upload BoundlessCoop-iOS-AltServer.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BoundlessCoop-iOS-AltServer-IPA
+          path: ios-app/BoundlessCoop-iOS-AltServer.ipa
+
+      - name: Publish Direct Download Release (latest-ipa)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ipa
+          name: "Boundless Black 2 Co-op iOS IPA (AltServer / SideStore)"
+          files: ios-app/BoundlessCoop-iOS-AltServer.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
