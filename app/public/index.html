@@ -8,10 +8,10 @@
   <title>Boundless Black 2 — Co-op Emulator</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body data-skin="obsidian">
+<body data-skin="obsidian" data-landscape="hybrid">
   <div id="appRoot" class="console-root">
 
-    <!-- ==================== PRE-GAME LAUNCH HUB (Delta / Ignited Library Style) ==================== -->
+    <!-- ==================== PRE-GAME LAUNCH HUB ==================== -->
     <section id="homeHubOverlay" class="hub-overlay">
       <div class="hub-container">
         <div class="hub-topbar">
@@ -19,17 +19,16 @@
             <span class="hub-logo-mark">B2</span>
             <div>
               <div class="hub-title">Boundless EMU</div>
-              <div class="hub-sub">Nintendo DS · P2P Co-op Edition</div>
+              <div class="hub-sub">Nintendo DS · 2P–3P Co-op Edition</div>
             </div>
           </div>
           <button id="btnHubOpenMenu" class="hub-icon-btn" type="button" aria-label="Cài đặt">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
         </div>
 
         <div class="cartridge-hero">
           <div class="cartridge-art">
-            <div class="art-glow"></div>
             <div class="art-pokeballs">
               <span class="orb orb-red"></span>
               <span class="orb-bolt"></span>
@@ -37,10 +36,10 @@
             </div>
             <div class="art-tag">NTR-IMWE-USA · 60 FPS JIT</div>
             <h1>Pokémon Boundless Black 2</h1>
-            <p>v1.0.8 · Unova + Johto · Full Double Battle · 2P–3P Co-op</p>
+            <p>v1.0.8 · Unova + Johto · Full Double Battle · P2P Co-op</p>
           </div>
 
-          <div class="hub-status-msg" id="hubRomStatus">Sẵn sàng khởi chạy (tự động ghép bản mod Co-op ngầm)</div>
+          <div class="hub-status-msg" id="hubRomStatus">Sẵn sàng khởi chạy</div>
 
           <div class="hub-actions">
             <button id="btnQuickStartRom" class="hub-btn-play" type="button">
@@ -50,41 +49,41 @@
 
             <div class="hub-sub-actions">
               <label class="hub-btn-glass">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                 <span>Chọn file .nds</span>
                 <input type="file" id="romFileInputQuick" accept=".nds" hidden />
               </label>
 
               <label class="hub-btn-glass">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                <span>Nhập Save (.sav/.dsv)</span>
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Nhập Save</span>
                 <input type="file" id="saveFileInputQuick" accept=".dsv,.sav" hidden />
               </label>
             </div>
 
             <button id="btnHubCoopRoom" class="hub-btn-coop" type="button">
               <span class="live-dot" id="hubNetDot"></span>
-              <span id="hubRoomLabel">Phòng Co-op Wi-Fi / VPN (Đang Offline)</span>
+              <span id="hubRoomLabel">Phòng Co-op Wi-Fi / VPN (Offline)</span>
             </button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ==================== LIVE LAYOUT EDITOR BAR (Hidden unless editing buttons) ==================== -->
+    <!-- ==================== LIVE LAYOUT EDITOR BAR ==================== -->
     <div id="layoutEditorBar" class="editor-hud hidden">
       <div class="editor-top-row">
-        <span class="editor-title">Kéo nút để di chuyển · Chạm nút để chỉnh cỡ riêng</span>
+        <span class="editor-title">Kéo thả các cụm nút · Lưu riêng Dọc &amp; Ngang</span>
         <div class="editor-btns">
-          <button id="btnResetLayout" class="ed-btn ed-btn-ghost" type="button">Đặt lại</button>
+          <button id="btnResetLayout" class="ed-btn ed-btn-ghost" type="button">Mặc định</button>
           <button id="btnDoneLayout" class="ed-btn ed-btn-save" type="button">Lưu</button>
         </div>
       </div>
       <div class="editor-sliders">
-        <label>Cỡ nút đang chọn (<span id="lblSelectedWidget">D-Pad</span>): <strong id="lblWidgetScale">100%</strong>
+        <label>Cỡ cụm (<span id="lblSelectedWidget">DPad</span>): <strong id="lblWidgetScale">100%</strong>
           <input type="range" id="rngWidgetScale" min="65" max="150" value="100" />
         </label>
-        <label>Độ mờ toàn bộ nút: <strong id="lblGlobalOpacity">92%</strong>
+        <label>Độ rõ nút bấm: <strong id="lblGlobalOpacity">92%</strong>
           <input type="range" id="rngEditorOpacity" min="20" max="100" value="92" />
         </label>
       </div>
@@ -93,7 +92,7 @@
     <!-- ==================== FLOATING CO-OP INVITE TOAST ==================== -->
     <div id="floatingInviteToast" class="floating-toast hidden"></div>
 
-    <!-- ==================== EDGE-TO-EDGE NINTENDO DS STAGE ==================== -->
+    <!-- ==================== ADAPTIVE PORTRAIT & LANDSCAPE NINTENDO DS STAGE ==================== -->
     <main class="ds-console" id="consoleStage">
       <!-- Dual DS Display Bezel -->
       <div class="ds-bezel" id="dsScreens">
@@ -107,7 +106,7 @@
           <div class="hinge-groove"></div>
           <div class="hinge-leds">
             <span class="led led-power"></span>
-            <span class="led led-wifi" id="netDot" title="Trạng thái Co-op"></span>
+            <span class="led led-wifi" id="netDot"></span>
           </div>
         </div>
 
@@ -116,79 +115,95 @@
         </div>
       </div>
 
-      <!-- ==================== CUSTOMIZABLE HANDHELD CONTROLLER SKIN ==================== -->
+      <!-- ==================== NON-OVERLAPPING GRID/FLEX CONTROLLER DECK ==================== -->
       <section class="skin-controls" id="controllerDeck">
-        <!-- Draggable Group: L Bumper -->
-        <div class="ctrl-widget widget-l" data-widget="L">
-          <button class="bumper-btn" data-pad-btn="L" type="button">L</button>
-        </div>
+        <!-- Row 1: L Bumper · Compact Icon Pill · R Bumper (Zero Collision!) -->
+        <div class="deck-row deck-row-top">
+          <div class="ctrl-widget widget-l" data-widget="L">
+            <button class="bumper-btn" data-pad-btn="L" type="button">L</button>
+          </div>
 
-        <!-- Draggable Group: Quick Utility Strip (Turbo, Quick Save, Sound, Co-op) -->
-        <div class="ctrl-widget widget-quick" data-widget="QuickBar">
-          <div class="quick-strip">
-            <button id="btnFastForward" class="q-pill" type="button" title="Tua nhanh">
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>
-              <span id="ffLabel">1x</span>
-            </button>
-            <button id="btnQuickSave" class="q-pill" type="button" title="Lưu nhanh (Quick Save)">Lưu</button>
-            <button id="btnQuickLoad" class="q-pill" type="button" title="Nạp nhanh (Quick Load)">Nạp</button>
-            <button id="btnAudio" class="q-pill" type="button" title="Âm thanh">
-              <span id="audioIconText">Tắt loa</span>
-            </button>
+          <div class="ctrl-widget widget-quick" data-widget="QuickBar">
+            <div class="quick-strip">
+              <button id="btnFastForward" class="q-icon-btn" type="button" title="Tua nhanh (Chạm: đổi 1x/2x/3x · Giữ: Turbo)">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>
+                <span id="ffLabel">1x</span>
+              </button>
+
+              <button id="btnAudio" class="q-icon-btn audio-on" type="button" title="Bật / Tắt Âm Thanh">
+                <svg id="svgSpeakerOn" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                <svg id="svgSpeakerOff" class="hidden" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+              </button>
+
+              <button id="btnQuickSave" class="q-icon-btn" type="button" title="Lưu trạng thái nhanh (Ô 1)">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg>
+              </button>
+
+              <button id="btnQuickLoad" class="q-icon-btn" type="button" title="Nạp trạng thái nhanh (Ô 1)">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              </button>
+
+              <button id="btnCycleLandscape" class="q-icon-btn landscape-only-btn" type="button" title="Đổi kiểu màn hình ngang">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="4" width="12" height="16" rx="2"/><rect x="16" y="8" width="6" height="12" rx="1.5"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="ctrl-widget widget-r" data-widget="R">
+            <button class="bumper-btn" data-pad-btn="R" type="button">R</button>
           </div>
         </div>
 
-        <!-- Draggable Group: R Bumper -->
-        <div class="ctrl-widget widget-r" data-widget="R">
-          <button class="bumper-btn" data-pad-btn="R" type="button">R</button>
-        </div>
+        <!-- Row 2: Sculpted 8-Way D-Pad (Left) & Diamond ABXY (Right) -->
+        <div class="deck-row deck-row-mid">
+          <div class="ctrl-widget widget-dpad" data-widget="DPad">
+            <div class="dpad-zone" id="dpadZone" aria-label="D-Pad">
+              <div class="dpad-well"></div>
+              <div class="dpad-housing">
+                <div class="dpad-arm arm-up" id="visUp">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M12 7.5l-5.5 6.5h11z"/></svg>
+                </div>
+                <div class="dpad-arm arm-left" id="visLeft">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M7.5 12l6.5-5.5v11z"/></svg>
+                </div>
+                <div class="dpad-arm arm-right" id="visRight">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M16.5 12l-6.5-5.5v11z"/></svg>
+                </div>
+                <div class="dpad-arm arm-down" id="visDown">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M12 16.5l-5.5-6.5h11z"/></svg>
+                </div>
+                <div class="dpad-pivot"></div>
+              </div>
+            </div>
+          </div>
 
-        <!-- Draggable Group: Sculpted 8-Way Cross D-Pad -->
-        <div class="ctrl-widget widget-dpad" data-widget="DPad">
-          <div class="dpad-zone" id="dpadZone" aria-label="D-Pad">
-            <div class="dpad-housing">
-              <div class="dpad-arm arm-up" id="visUp">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 7l-6 7h12z"/></svg>
-              </div>
-              <div class="dpad-arm arm-left" id="visLeft">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M7 12l7-6v12z"/></svg>
-              </div>
-              <div class="dpad-arm arm-right" id="visRight">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M17 12l-7-6v12z"/></svg>
-              </div>
-              <div class="dpad-arm arm-down" id="visDown">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 17l-6-7h12z"/></svg>
-              </div>
-              <div class="dpad-pivot"></div>
+          <div class="ctrl-widget widget-abxy" data-widget="ABXY">
+            <div class="abxy-zone" id="abxyZone" aria-label="ABXY">
+              <div class="face-btn face-x" id="visX"><span>X</span></div>
+              <div class="face-btn face-y" id="visY"><span>Y</span></div>
+              <div class="face-btn face-a" id="visA"><span>A</span></div>
+              <div class="face-btn face-b" id="visB"><span>B</span></div>
             </div>
           </div>
         </div>
 
-        <!-- Draggable Group: Sculpted Diamond ABXY -->
-        <div class="ctrl-widget widget-abxy" data-widget="ABXY">
-          <div class="abxy-zone" id="abxyZone" aria-label="ABXY">
-            <div class="face-btn face-x" id="visX"><span>X</span></div>
-            <div class="face-btn face-y" id="visY"><span>Y</span></div>
-            <div class="face-btn face-a" id="visA"><span>A</span></div>
-            <div class="face-btn face-b" id="visB"><span>B</span></div>
-          </div>
-        </div>
+        <!-- Row 3: System Console Bar (SELECT · Menu Pokéball Emblem · START · Co-op) -->
+        <div class="deck-row deck-row-bot">
+          <div class="ctrl-widget widget-sys" data-widget="System">
+            <div class="sys-dock">
+              <button class="meta-pill" data-pad-btn="SELECT" type="button">SELECT</button>
 
-        <!-- Draggable Group: Bottom System Dock (Select · Menu Orb · Start · Co-op) -->
-        <div class="ctrl-widget widget-sys" data-widget="System">
-          <div class="sys-dock">
-            <button class="meta-pill" data-pad-btn="SELECT" type="button">SELECT</button>
+              <button id="btnTogglePanel" class="menu-orb-btn" type="button" title="Menu Cài Đặt / Cheat / Co-op">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="15" y1="12" x2="21" y2="12"/><circle cx="12" cy="12" r="2.6"/></svg>
+              </button>
 
-            <button id="btnTogglePanel" class="menu-orb-btn" type="button" title="Mở Menu Giả Lập">
-              <span class="menu-orb-ring"></span>
-            </button>
+              <button class="meta-pill" data-pad-btn="START" type="button">START</button>
 
-            <button class="meta-pill" data-pad-btn="START" type="button">START</button>
-
-            <button id="btnQuickBattleSheet" class="coop-mini-pill" type="button" title="Phòng Co-op">
-              <span class="coop-mini-dot" id="miniCoopDot"></span>
-              <span id="roomPill">Co-op</span>
-            </button>
+              <button id="btnQuickBattleSheet" class="coop-mini-pill" type="button" title="Mở Phòng Co-op">
+                <span class="coop-mini-dot" id="miniCoopDot"></span>
+                <span id="roomPill">Co-op</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -258,7 +273,7 @@
             <div class="row-gap">
               <button id="btnAutoLoadRom" class="btn-primary" type="button">Nạp ROM trong App</button>
               <label class="btn-outline file-label">
-                Chọn file .nds
+                Đổi file .nds
                 <input type="file" id="romFileInput" accept=".nds" hidden />
               </label>
             </div>
@@ -270,11 +285,16 @@
               <button id="btnExportDsv" class="btn-outline" type="button">Xuất .dsv (Delta)</button>
               <button id="btnExportSav" class="btn-outline" type="button">Xuất .sav</button>
             </div>
-            <div class="tiny-status" id="saveStatusText">Save trong game tự động lưu riêng trên máy bạn.</div>
+            <div class="tiny-status" id="saveStatusText">Save lưu riêng trên từng thiết bị.</div>
           </div>
 
           <div class="panel-card">
-            <h3>Tốc Độ &amp; Thời Gian Trong Game (RTC)</h3>
+            <h3>Âm Lượng, Tốc Độ &amp; Giờ Ngày/Đêm (RTC)</h3>
+            <div class="slider-stack" style="margin-bottom:10px;">
+              <label>Âm lượng nhạc game: <strong id="lblAudioGain">180%</strong>
+                <input type="range" id="rngAudioGain" min="0" max="260" value="180" />
+              </label>
+            </div>
             <div class="form-grid">
               <label>Tốc độ chạy
                 <select id="speedSelect">
@@ -284,12 +304,12 @@
                   <option value="4">Siêu tốc 4x</option>
                 </select>
               </label>
-              <label>Đổi Giờ Ngày/Đêm (Tiến hóa)
+              <label>Giờ trong game (RTC)
                 <select id="rtcClockSelect">
                   <option value="0">Giờ thực điện thoại</option>
                   <option value="8">Buổi Sáng (+8h)</option>
                   <option value="13">Buổi Trưa (+13h)</option>
-                  <option value="17">Hoàng Hôn / Dusk (+17h)</option>
+                  <option value="17">Hoàng Hôn (+17h)</option>
                   <option value="22">Ban Đêm (+22h)</option>
                 </select>
               </label>
@@ -297,22 +317,21 @@
           </div>
         </div>
 
-        <!-- TAB 2: CHEAT ENGINE (INSTANT BOUNDLESS RAM CHEATS + ACTION REPLAY) -->
+        <!-- TAB 2: CHEAT ENGINE -->
         <div class="tab-pane" id="tabCheats">
           <div class="panel-card">
             <div class="card-title-row">
-              <h3>Bơm Nhanh Trực Tiếp Đội Hình (Boundless v1.0.8)</h3>
-              <span class="badge-subtle">An toàn Checksum</span>
+              <h3>Bơm Nhanh Đội Hình (Boundless v1.0.8)</h3>
+              <span class="badge-subtle">Chuẩn Checksum</span>
             </div>
-            <p class="muted">Tác động trực tiếp lên 6 Pokémon đang mang trong người (hãy mở xem Party trong game sau khi bấm):</p>
             <div class="cheat-instant-grid">
-              <button id="btnCheatHealParty" class="cheat-act-btn" type="button">Hồi Đầy Máu &amp; PP Cả Đội</button>
+              <button id="btnCheatHealParty" class="cheat-act-btn" type="button">Hồi Đầy Máu &amp; PP</button>
               <button id="btnCheatMaxIv" class="cheat-act-btn" type="button">Max 6 Chỉ Số IV (31×6)</button>
               <button id="btnCheatMaxFriend" class="cheat-act-btn" type="button">Max Thân Thiện (255)</button>
-              <button id="btnCheatPokerus" class="cheat-act-btn" type="button">Kích Hoạt Pokérus (x2 EV)</button>
+              <button id="btnCheatPokerus" class="cheat-act-btn" type="button">Kích Hoạt Pokérus</button>
             </div>
 
-            <div class="sub-hdr">Trao Vật Phẩm Hiếm Vào Pokémon Đầu Đội (Lấy ra cất vào Túi):</div>
+            <div class="sub-hdr">Trao Vật Phẩm Vào Pokémon Đầu Đội (#1):</div>
             <div class="row-gap">
               <select id="cheatItemSelect" style="flex:1;">
                 <option value="1">Master Ball (Bắt 100%)</option>
@@ -325,28 +344,28 @@
                 <option value="221">Choice Band (+50% Atk)</option>
                 <option value="270">Life Orb (+30% Sát thương)</option>
               </select>
-              <button id="btnGiveHeldItem" class="btn-accent" type="button">Gắn Cho Slot 1</button>
+              <button id="btnGiveHeldItem" class="btn-accent" type="button">Gắn</button>
             </div>
             <div class="tiny-status" id="instantCheatStatus"></div>
           </div>
 
           <div class="panel-card">
             <div class="card-title-row">
-              <h3>Mã Action Replay (Chạy Theo VBlank)</h3>
+              <h3>Mã Action Replay (AR)</h3>
               <span class="badge-subtle" id="arActiveCountBadge">0 đang bật</span>
             </div>
             <div id="arCheatList" class="ar-list"></div>
 
             <div class="sub-hdr" style="margin-top:12px;">Thêm Mã Action Replay Mới:</div>
-            <input type="text" id="customArName" placeholder="Tên cheat (vd: Bất tử máu / Đi xuyên tường)" style="margin-bottom:6px;" />
-            <textarea id="customArCode" rows="3" placeholder="Dán mã Hex Action Replay (XXXXXXXX YYYYYYYY mỗi dòng)"></textarea>
+            <input type="text" id="customArName" placeholder="Tên mã cheat" style="margin-bottom:6px;" />
+            <textarea id="customArCode" rows="3" placeholder="XXXXXXXX YYYYYYYY (mỗi dòng 16 ký tự Hex)"></textarea>
             <div class="row-gap" style="margin-top:8px;">
-              <button id="btnAddCustomAr" class="btn-primary full-w" type="button">+ Lưu &amp; Bật Mã Action Replay</button>
+              <button id="btnAddCustomAr" class="btn-primary full-w" type="button">+ Lưu &amp; Bật Mã AR</button>
             </div>
           </div>
         </div>
 
-        <!-- TAB 3: P2P CO-OP ROOM & BATTLE COORDINATOR -->
+        <!-- TAB 3: P2P CO-OP -->
         <div class="tab-pane" id="tabCoop">
           <div class="panel-card">
             <h3>Phòng Co-op P2P (Wi-Fi / VPN / Mở Port)</h3>
@@ -361,19 +380,19 @@
 
             <div id="notConnectedBox">
               <div class="row-gap" style="margin-top:10px;">
-                <button id="btnHostRoom" class="btn-primary full-w" type="button">Tạo Phòng Mới (Làm Chủ Phòng)</button>
+                <button id="btnHostRoom" class="btn-primary full-w" type="button">Tạo Phòng Mới (Host)</button>
               </div>
               <div class="join-box">
                 <input type="text" id="joinCodeInput" placeholder="Mã phòng hoặc IP:Port (vd 192.168.1.5:7777)" />
                 <button id="btnJoinRoom" class="btn-accent" type="button">Vào</button>
               </div>
-              <div class="sub-hdr">Phòng đang mở trên Wi-Fi / VPN:</div>
+              <div class="sub-hdr">Phòng đang mở quanh bạn:</div>
               <div id="lanRoomsList" class="lan-list muted">Đang quét tự động...</div>
             </div>
 
             <div id="connectedRoomBox" class="hidden">
               <div class="endpoints-box" id="hostEndpointsBox"></div>
-              <div class="sub-hdr">Người chơi trong phòng (<span id="memberCount">1</span>/3):</div>
+              <div class="sub-hdr">Thành viên (<span id="memberCount">1</span>/3):</div>
               <ul id="roomMembersList" class="member-list"></ul>
               <div class="row-gap" style="margin-top:10px;">
                 <button id="btnTriggerCoopBattle" class="btn-accent" type="button">Mời Đánh Co-op</button>
@@ -383,11 +402,10 @@
           </div>
 
           <div class="panel-card" id="battleCard">
-            <h3>Điều Phối Trận Đấu Co-op (2P Double / 3P Triple)</h3>
+            <h3>Điều Phối Trận Co-op (2P Double / 3P Triple)</h3>
             <div id="battleIdleHint" class="muted">
-              2 người ghép đội <strong>3 + 3</strong>, 3 người ghép đội <strong>2 + 2 + 2</strong>, giữ nguyên túi bóng &amp; Save độc lập từng máy.
+              2 người ghép đội <strong>3 + 3</strong>, 3 người ghép đội <strong>2 + 2 + 2</strong>, giữ nguyên Save độc lập.
             </div>
-
             <div id="incomingInviteBox" class="alert-box hidden"></div>
 
             <div id="initiateBattleBox" class="sub-box hidden">
@@ -436,22 +454,39 @@
           </div>
         </div>
 
-        <!-- TAB 4: SKIN THEMES, BUTTON CUSTOMIZER & GRAPHICS -->
+        <!-- TAB 4: SKIN, LAYOUT CUSTOMIZER & LANDSCAPE MODES -->
         <div class="tab-pane" id="tabSkin">
           <div class="panel-card">
-            <h3>Tuỳ Chỉnh Vị Trí &amp; Kích Cỡ Nút Bấm</h3>
-            <p class="muted">Kéo thả tự do từng cụm nút (D-Pad, ABXY, L, R, Start/Select) và chỉnh kích cỡ theo ngón tay của bạn:</p>
-            <button id="btnEnterLayoutEditor" class="btn-primary full-w" type="button">Chỉnh Vị Trí &amp; Cỡ Nút Trên Màn Hình</button>
+            <h3>Tuỳ Chỉnh Nút Bấm &amp; Bố Cục Ngang/Dọc</h3>
+            <button id="btnEnterLayoutEditor" class="btn-primary full-w" type="button">Kéo Thả Chỉnh Vị Trí &amp; Cỡ Nút</button>
+
+            <div class="form-grid" style="margin-top:10px;">
+              <label>Kiểu màn hình khi Xoay Ngang
+                <select id="landscapeModeSelect">
+                  <option value="hybrid">Màn chính siêu to + Màn dưới bên phải</option>
+                  <option value="dual">2 màn đôi cân đối cực đại</option>
+                  <option value="swap">Màn cảm ứng dưới siêu to</option>
+                  <option value="grips">Tay cầm 2 bên (0% che màn)</option>
+                </select>
+              </label>
+              <label>Bộ lọc nét 2D
+                <select id="shaderSelect">
+                  <option value="crisp">Sắc nét (Crisp 2D)</option>
+                  <option value="glow">Dịu mắt (Glow)</option>
+                  <option value="off">Mặc định (Gốc)</option>
+                </select>
+              </label>
+            </div>
 
             <div class="slider-stack" style="margin-top:12px;">
-              <label>Cỡ tổng thể các nút: <strong id="lblGlobalScale">100%</strong>
+              <label>Cỡ tổng thể nút bấm: <strong id="lblGlobalScale">100%</strong>
                 <input type="range" id="rngGlobalScale" min="75" max="135" value="100" />
               </label>
-              <label>Độ trong suốt nút bấm: <strong id="lblOpacityTab">92%</strong>
+              <label>Độ rõ nút bấm: <strong id="lblOpacityTab">92%</strong>
                 <input type="range" id="rngOpacityTab" min="20" max="100" value="92" />
               </label>
-              <label>Kích cỡ màn hình DS: <strong id="lblScreenScale">100%</strong>
-                <input type="range" id="rngScreenScale" min="80" max="106" value="100" />
+              <label>Tỷ lệ thu phóng màn hình DS: <strong id="lblScreenScale">100%</strong>
+                <input type="range" id="rngScreenScale" min="80" max="105" value="100" />
               </label>
             </div>
 
@@ -472,7 +507,7 @@
           </div>
 
           <div class="panel-card">
-            <h3>Chủ Đề Vỏ Máy (Controller Skin) &amp; Màn Hình</h3>
+            <h3>Màu Vỏ Máy (Controller Skin)</h3>
             <div class="skin-swatch-grid" id="skinPickerGrid">
               <button class="skin-swatch active" data-skin-pick="obsidian" type="button">
                 <span class="sw-dot sw-obsidian"></span>Obsidian Pro
@@ -486,23 +521,6 @@
               <button class="skin-swatch" data-skin-pick="atomic" type="button">
                 <span class="sw-dot sw-atomic"></span>Atomic Violet
               </button>
-            </div>
-
-            <div class="form-grid" style="margin-top:10px;">
-              <label>Bộ lọc nét 2D
-                <select id="shaderSelect">
-                  <option value="crisp">Sắc nét (Crisp 2D)</option>
-                  <option value="glow">Dịu mắt (Glow)</option>
-                  <option value="off">Mặc định (Gốc)</option>
-                </select>
-              </label>
-              <label>Bố cục xoay ngang
-                <select id="landscapeModeSelect">
-                  <option value="split">2 màn bằng nhau (50/50)</option>
-                  <option value="focus">Màn trên lớn (72/28)</option>
-                  <option value="toponly">Chỉ hiện màn chính</option>
-                </select>
-              </label>
             </div>
           </div>
         </div>

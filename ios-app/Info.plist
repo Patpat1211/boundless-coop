@@ -17,9 +17,9 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>2.0.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>5</string>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>UIDeviceFamily</key>
@@ -27,8 +27,12 @@
     <integer>1</integer>
     <integer>2</integer>
   </array>
+  <key>UILaunchStoryboardName</key>
+  <string>LaunchScreen</string>
   <key>UILaunchScreen</key>
   <dict/>
+  <key>UIRequiresFullScreen</key>
+  <true/>
   <key>UIStatusBarHidden</key>
   <true/>
   <key>UIViewControllerBasedStatusBarAppearance</key>
@@ -62,8 +66,15 @@
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Boundless Co-op kết nối P2P trực tiếp qua Wi-Fi, Điểm truy cập cá nhân (Hotspot), LAN hoặc VPN (Tailscale / ZeroTier) để tạo phòng và chơi cùng bạn bè.</string>
+  <string>Boundless Co-op kết nối P2P trực tiếp qua Wi-Fi, Hotspot, LAN hoặc VPN (Tailscale / ZeroTier) để tạo phòng và chơi cùng bạn bè.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_boundlesscoop._tcp</string>

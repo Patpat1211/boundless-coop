@@ -48,14 +48,16 @@ const spriteOverlayCanvas = document.getElementById('spriteOverlayCanvas');
 const display = new DualScreenRenderer(topCanvas, bottomCanvas);
 
 // ================= PERSISTENT USER PREFERENCES & SKIN LAYOUT =================
-const PREFS_KEY = 'bb2_emu_prefs_v3';
+const PREFS_KEY = 'bb2_emu_prefs_v4';
+const LANDSCAPE_MODES = ['hybrid', 'dual', 'swap', 'grips'];
 const defaultPrefs = {
   skin: 'obsidian',
-  landscapeMode: 'split',
+  landscapeMode: 'hybrid',
   shader: 'crisp',
   globalBtnScale: 100,
-  btnOpacity: 92,
+  btnOpacity: 94,
   screenScale: 100,
+  audioGain: 180,
   haptics: true,
   autoRun: false,
   edgeSmooth: true,
@@ -124,7 +126,7 @@ const state = {
 const widgetEls = [...document.querySelectorAll('.ctrl-widget')];
 
 function isLandscapeViewport() {
-  return window.innerWidth > window.innerHeight && window.innerHeight <= 560;
+  return window.innerWidth > window.innerHeight && window.innerHeight <= 580;
 }
 
 function getActiveWidgetStore() {
@@ -149,6 +151,8 @@ function applyAppearanceAndLayout() {
   document.getElementById('lblGlobalOpacity').textContent = `${prefs.btnOpacity}%`;
   document.getElementById('rngScreenScale').value = String(prefs.screenScale);
   document.getElementById('lblScreenScale').textContent = `${prefs.screenScale}%`;
+  document.getElementById('rngAudioGain').value = String(prefs.audioGain ?? 180);
+  document.getElementById('lblAudioGain').textContent = `${prefs.audioGain ?? 180}%`;
   document.getElementById('chkHaptics').checked = prefs.haptics;
   document.getElementById('chkAutoRun').checked = prefs.autoRun;
   document.getElementById('chkEdgeSmooth').checked = prefs.edgeSmooth;
@@ -195,6 +199,19 @@ document.getElementById('shaderSelect').addEventListener('change', (e) => {
 });
 document.getElementById('landscapeModeSelect').addEventListener('change', (e) => {
   prefs.landscapeMode = e.target.value;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('btnCycleLandscape').addEventListener('click', () => {
+  if (state.editingLayout) return;
+  triggerHaptic('light');
+  const idx = LANDSCAPE_MODES.indexOf(prefs.landscapeMode);
+  prefs.landscapeMode = LANDSCAPE_MODES[(idx + 1) % LANDSCAPE_MODES.length];
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngAudioGain').addEventListener('input', (e) => {
+  prefs.audioGain = Number(e.target.value);
   savePrefs();
   applyAppearanceAndLayout();
 });
@@ -414,19 +431,28 @@ document.getElementById('rtcClockSelect').addEventListener('change', (e) => {
   if (state.core?._setClockHours) state.core._setClockHours(hrs);
 });
 
-// ================= STEREO AUDIO ENGINE (FIXED HEAP16 BUFFER VIEW) =================
+// ================= STEREO AUDIO ENGINE (AUTO-UNLOCKED + AMPLIFIED SPU GAIN) =================
 let audioCtx = null;
 let audioNode = null;
-let audioEnabled = false;
+let audioEnabled = true;
 
-function toggleAudio() {
-  if (state.editingLayout) return;
-  triggerHaptic('light');
+function syncAudioUi() {
+  const btn = document.getElementById('btnAudio');
+  btn.classList.toggle('audio-on', audioEnabled);
+  document.getElementById('svgSpeakerOn').classList.toggle('hidden', !audioEnabled);
+  document.getElementById('svgSpeakerOff').classList.toggle('hidden', audioEnabled);
+}
+syncAudioUi();
+
+function ensureAudioRunning() {
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor) return;
   if (!audioCtx) {
     audioCtx = new AudioCtor({ sampleRate: 44100 });
-    if (state.core?._setSampleRate) state.core._setSampleRate(audioCtx.sampleRate);
+    if (state.core) {
+      state.core._setSampleRate?.(audioCtx.sampleRate);
+      state.core._setSpuPitch?.(100);
+    }
     audioNode = audioCtx.createScriptProcessor(2048, 0, 2);
     audioNode.onaudioprocess = (ev) => {
       const outL = ev.outputBuffer.getChannelData(0);
@@ -438,11 +464,12 @@ function toggleAudio() {
       }
       const frames = outL.length;
       const got = state.core._fillAudioBuffer(frames);
+      const gain = (prefs.audioGain ?? 180) / 100.0;
       const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, Math.max(got, 1) * 2);
       for (let i = 0; i < frames; i++) {
         if (i < got) {
-          outL[i] = i16[i * 2] / 32768.0;
-          outR[i] = i16[i * 2 + 1] / 32768.0;
+          outL[i] = Math.tanh((i16[i * 2] / 32768.0) * gain);
+          outR[i] = Math.tanh((i16[i * 2 + 1] / 32768.0) * gain);
         } else {
           outL[i] = 0;
           outR[i] = 0;
@@ -451,13 +478,27 @@ function toggleAudio() {
     };
     audioNode.connect(audioCtx.destination);
   }
-  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
+}
+
+function toggleAudio() {
+  if (state.editingLayout) return;
+  triggerHaptic('light');
+  ensureAudioRunning();
   audioEnabled = !audioEnabled;
-  const btn = document.getElementById('btnAudio');
-  btn.classList.toggle('audio-on', audioEnabled);
-  document.getElementById('audioIconText').textContent = audioEnabled ? 'Bật loa' : 'Tắt loa';
+  syncAudioUi();
 }
 document.getElementById('btnAudio').addEventListener('click', toggleAudio);
+
+// Unlock iOS WebAudio on the very first touch/click anywhere in the app!
+window.addEventListener('pointerdown', () => {
+  if (audioEnabled) ensureAudioRunning();
+}, { passive: true });
+window.addEventListener('touchstart', () => {
+  if (audioEnabled) ensureAudioRunning();
+}, { passive: true });
 
 // ================= MULTI-TOUCH 8-WAY D-PAD + DIAMOND ABXY + HAPTICS =================
 const dpadZone = document.getElementById('dpadZone');
@@ -640,8 +681,9 @@ async function ensureCore() {
   if (state.core) return state.core;
   globalThis.wasmReady = () => {};
   const core = await createDesmume({ locateFile: (p) => `/core/${p}` });
-  if (audioCtx && core._setSampleRate) core._setSampleRate(audioCtx.sampleRate);
-  if (core._setEdgeSmoothing) core._setEdgeSmoothing(prefs.edgeSmooth ? 1 : 0);
+  core._setSampleRate?.(audioCtx ? audioCtx.sampleRate : 44100);
+  core._setSpuPitch?.(100);
+  core._setEdgeSmoothing?.(prefs.edgeSmooth ? 1 : 0);
   state.core = core;
   return core;
 }
@@ -1758,5 +1800,8 @@ document.addEventListener('visibilitychange', () => {
   sendP2p({ type: 'APP_STATE', inBackground: document.hidden }).catch(() => {});
 });
 window.__onAppLifecycle = (st) => {
+  if (st === 'foreground' && audioEnabled && audioCtx?.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
   sendP2p({ type: 'APP_STATE', inBackground: st === 'background' }).catch(() => {});
 };

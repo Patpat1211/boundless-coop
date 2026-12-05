@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import AVFoundation
 import UniformTypeIdentifiers
 
 @main
@@ -10,14 +11,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         UIApplication.shared.isIdleTimerDisabled = true
+        configureGameAudioSession()
         let win = UIWindow(frame: UIScreen.main.bounds)
-        win.backgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.09, alpha: 1.0)
+        win.backgroundColor = UIColor(red: 0.035, green: 0.043, blue: 0.067, alpha: 1.0)
         let vc = CoopViewController()
         self.mainVC = vc
         win.rootViewController = vc
         win.makeKeyAndVisible()
         self.window = win
         return true
+    }
+
+    func configureGameAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
     }
 
     // Support "Share / Open in Boundless Co-op" directly from Safari, Zalo, Telegram, or Files!
@@ -178,6 +186,8 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     @objc private func onDidBecomeActive() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
         _ = localServer.coordinator.clientSend(["type": "APP_STATE", "inBackground": false])
         webView.evaluateJavaScript("window.__onAppLifecycle && window.__onAppLifecycle('foreground');", completionHandler: nil)
     }
