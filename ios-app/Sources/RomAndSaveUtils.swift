@@ -5,6 +5,7 @@ import CryptoKit
 /// + Delta-compatible .sav <-> .dsv converter.
 /// Zero 512MB SHA-256 scans on launch — inspects 25KB NARC header in < 2ms and patches via APFS clonefile!
 enum RomAndSaveUtils {
+    static let expectedRomSha256 = "dccaf33cf2cc2585b2a0d097adc0a919725f3e3d8682f2622fe48d2c2b7ab711"
     static let dsvCookie = "|-DESMUME SAVE-|"
     static let dsvSnipPrefix = "|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:"
     static let dsvFooterLen = 122
