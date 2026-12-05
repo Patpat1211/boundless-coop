@@ -137,6 +137,60 @@ export async function startDesktopAppInstance(opts = {}) {
       return;
     }
 
+    function resolveDesktopRom() {
+      const patchedCopy = path.join(ROOT_DIR, 'artifacts', 'Boundless Black 2 v1.0.8-coop.nds');
+      const baseRom = path.join(ROOT_DIR, 'Boundless Black 2 v1.0.8.nds');
+      const targetPath = fs.existsSync(patchedCopy) ? patchedCopy : baseRom;
+      if (!fs.existsSync(targetPath)) return null;
+      const fileSize = fs.statSync(targetPath).size;
+      let bootSize = fileSize;
+      const fd = fs.openSync(targetPath, 'r');
+      const hdr = Buffer.alloc(512);
+      fs.readSync(fd, hdr, 0, 512, 0);
+      fs.closeSync(fd);
+      const used = hdr.readUInt32LE(0x80);
+      const aligned = Math.ceil(used / 65536) * 65536;
+      if (aligned >= 8 * 1024 * 1024 && aligned < fileSize) bootSize = aligned;
+      return {
+        targetPath,
+        name: targetPath === patchedCopy ? 'Boundless Black 2 v1.0.8 (Co-op)' : 'Boundless Black 2 v1.0.8',
+        fileSize,
+        bootSize,
+        mode: targetPath === patchedCopy ? 'coop-patched-copy' : 'base-rom'
+      };
+    }
+
+    if (url.pathname === '/api/rom-meta' && req.method === 'GET') {
+      const info = resolveDesktopRom();
+      if (!info) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'LOCAL_ROM_NOT_FOUND' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, name: info.name, fileSize: info.fileSize, bootSize: info.bootSize, mode: info.mode }));
+      return;
+    }
+
+    if (url.pathname === '/api/rom-chunk' && req.method === 'GET') {
+      const info = resolveDesktopRom();
+      if (!info) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const offset = Number(url.searchParams.get('offset') || 0);
+      const reqLen = Number(url.searchParams.get('length') || 16777216);
+      const actualLen = Math.max(0, Math.min(reqLen, info.bootSize - offset));
+      const buf = Buffer.allocUnsafe(actualLen);
+      const fd = fs.openSync(info.targetPath, 'r');
+      fs.readSync(fd, buf, 0, actualLen, offset);
+      fs.closeSync(fd);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+      res.end(buf);
+      return;
+    }
+
     // Stream workspace ROM copy (auto-applying Co-op .bps patch on copy if enabled, keeping original ROM untouched!)
     if (url.pathname === '/api/local-rom' && req.method === 'GET') {
       const usePatched = url.searchParams.get('patched') !== '0';

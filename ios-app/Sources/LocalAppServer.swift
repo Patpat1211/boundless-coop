@@ -24,6 +24,13 @@ final class LocalAppServer {
     ]
 
     init() {
+        // Ensure Documents/ has a marker file immediately so "Boundless Co-op" folder is ALWAYS visible in iOS Files app!
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let readme = docs.appendingPathComponent("HUONG_DAN_BO_ROM_VAO_DAY.txt")
+        if !FileManager.default.fileExists(atPath: readme.path) {
+            let txt = "Bạn có thể chép file Boundless Black 2 v1.0.8.nds và file .sav / .dsv vào thư mục này, hoặc bấm nút 'Chọn file .nds' ngay bên trong ứng dụng Boundless Co-op.\n"
+            try? Data(txt.utf8).write(to: readme, options: .atomic)
+        }
         coordinator.onEventForUi = { [weak self] ev, data in
             self?.broadcastSse(event: ev, data: data)
         }
@@ -144,23 +151,48 @@ final class LocalAppServer {
             return
         }
 
-        if path == "/api/local-rom" && req.method == "GET" {
-            let files = (try? FileManager.default.contentsOfDirectory(at: documentsDir, includingPropertiesForKeys: nil)) ?? []
-            guard let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }) else {
-                sendJsonResponse(fd: fd, status: 404, obj: ["error": "Chưa có file .nds trong thư mục On My iPhone -> Boundless Co-op"])
+        if path == "/api/rom-meta" && req.method == "GET" {
+            guard let prepared = resolvePreparedRom() else {
+                sendJsonResponse(fd: fd, status: 404, obj: ["ok": false, "error": "NO_LOCAL_ROM"])
                 return
             }
-            var serveUrl = ndsUrl
-            var mode = "base-rom"
-            if query["patched"] != "0",
-               let bpsUrl = Bundle.main.url(forResource: "boundless-black-2-v1.0.8-coop", withExtension: "bps", subdirectory: "WebBundle/patches") {
-                let cachedTarget = cachesDir.appendingPathComponent("Boundless-Black-2-v1.0.8-coop.nds")
-                if let patched = try? RomAndSaveUtils.applyBpsPatchIfNeeded(sourceURL: ndsUrl, patchURL: bpsUrl, destURL: cachedTarget) {
-                    serveUrl = patched
-                    if patched == cachedTarget { mode = "coop-patched-copy" }
-                }
+            sendJsonResponse(fd: fd, status: 200, obj: [
+                "ok": true,
+                "name": prepared.displayName,
+                "fileSize": prepared.fileSize,
+                "bootSize": prepared.bootSize,
+                "mode": prepared.mode
+            ])
+            return
+        }
+
+        if path == "/api/rom-chunk" && req.method == "GET" {
+            guard let prepared = resolvePreparedRom(),
+                  let handle = try? FileHandle(forReadingFrom: prepared.url) else {
+                sendRawResponse(fd: fd, status: "404 Not Found", mime: "text/plain", body: Data())
+                return
             }
-            streamFileResponse(fd: fd, fileURL: serveUrl, mime: "application/octet-stream", extraHeaders: ["X-Rom-Mode: \(mode)"])
+            defer { try? handle.close() }
+            let offset = UInt64(query["offset"] ?? "0") ?? 0
+            let reqLen = Int(query["length"] ?? "16777216") ?? 16_777_216
+            let maxAvail = offset < UInt64(prepared.bootSize) ? Int(UInt64(prepared.bootSize) - offset) : 0
+            let actualLen = max(0, min(reqLen, maxAvail))
+            if actualLen == 0 {
+                sendRawResponse(fd: fd, status: "200 OK", mime: "application/octet-stream", body: Data())
+                return
+            }
+            try? handle.seek(toOffset: offset)
+            let chunk = handle.readData(ofLength: actualLen)
+            sendRawResponse(fd: fd, status: "200 OK", mime: "application/octet-stream", body: chunk)
+            return
+        }
+
+        if path == "/api/local-rom" && req.method == "GET" {
+            guard let prepared = resolvePreparedRom() else {
+                sendJsonResponse(fd: fd, status: 404, obj: ["error": "Chưa có file .nds trong ứng dụng. Hãy bấm Chọn file .nds!"])
+                return
+            }
+            streamFileResponse(fd: fd, fileURL: prepared.url, mime: "application/octet-stream", extraHeaders: ["X-Rom-Mode: \(prepared.mode)"])
             return
         }
 
@@ -367,14 +399,78 @@ final class LocalAppServer {
         }) {}
     }
 
+    private struct PreparedRomInfo {
+        let url: URL
+        let displayName: String
+        let fileSize: Int
+        let bootSize: Int
+        let mode: String
+    }
+
+    private let romPrepLock = NSLock()
+
+    private func resolvePreparedRom() -> PreparedRomInfo? {
+        romPrepLock.lock()
+        defer { romPrepLock.unlock() }
+
+        let files = (try? FileManager.default.contentsOfDirectory(at: documentsDir, includingPropertiesForKeys: nil)) ?? []
+        guard let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }) else {
+            return nil
+        }
+
+        var serveUrl = ndsUrl
+        var mode = "base-rom"
+        if let bpsUrl = Bundle.main.url(forResource: "boundless-black-2-v1.0.8-coop", withExtension: "bps", subdirectory: "WebBundle/patches") {
+            let cachedTarget = cachesDir.appendingPathComponent("Boundless-Black-2-v1.0.8-coop.nds")
+            if let patched = try? RomAndSaveUtils.applyBpsPatchIfNeeded(sourceURL: ndsUrl, patchURL: bpsUrl, destURL: cachedTarget) {
+                serveUrl = patched
+                if patched == cachedTarget { mode = "coop-patched-copy" }
+            }
+        }
+
+        guard let attr = try? FileManager.default.attributesOfItem(atPath: serveUrl.path),
+              let fSizeU64 = attr[.size] as? UInt64 else {
+            return nil
+        }
+        let fileSize = Int(fSizeU64)
+        var bootSize = fileSize
+
+        // Trim unused trailing 0xFF padding beyond NDS header totalUsedRomSize (0x80) to save ~38 MB iOS RAM!
+        if let h = try? FileHandle(forReadingFrom: serveUrl) {
+            let hdr = h.readData(ofLength: 512)
+            try? h.close()
+            if hdr.count >= 0x84 {
+                let used = hdr.subdata(in: 0x80..<0x84).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+                let aligned = ((Int(used) + 65535) / 65536) * 65536
+                if aligned >= 8 * 1024 * 1024 && aligned < fileSize {
+                    bootSize = aligned
+                }
+            }
+        }
+
+        return PreparedRomInfo(
+            url: serveUrl,
+            displayName: mode == "coop-patched-copy" ? "Boundless Black 2 v1.0.8 (Co-op)" : ndsUrl.lastPathComponent,
+            fileSize: fileSize,
+            bootSize: bootSize,
+            mode: mode
+        )
+    }
+
     private func sendAll(fd: Int32, _ data: Data) {
         data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.send(fd, ptr + sent, raw.count - sent, 0)
-                if n <= 0 { break }
-                sent += n
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && (errno == EINTR || errno == EAGAIN) {
+                    usleep(1000)
+                    continue
+                } else {
+                    break
+                }
             }
         }
     }

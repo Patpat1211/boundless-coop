@@ -41,14 +41,53 @@ const KEYBOARD_MAP = {
   KeyE: KEY_BITS.R
 };
 
+const isNativeIOS = Boolean(window.webkit?.messageHandlers?.nativePicker);
 const topCanvas = document.getElementById('topCanvas');
 const bottomCanvas = document.getElementById('bottomCanvas');
 const spriteOverlayCanvas = document.getElementById('spriteOverlayCanvas');
 const display = new DualScreenRenderer(topCanvas, bottomCanvas);
 
+// ================= PERSISTENT USER PREFERENCES & SKIN LAYOUT =================
+const PREFS_KEY = 'bb2_emu_prefs_v3';
+const defaultPrefs = {
+  skin: 'obsidian',
+  landscapeMode: 'split',
+  shader: 'crisp',
+  globalBtnScale: 100,
+  btnOpacity: 92,
+  screenScale: 100,
+  haptics: true,
+  autoRun: false,
+  edgeSmooth: true,
+  portraitWidgets: {},   // widgetName -> { x, y, scale }
+  landscapeWidgets: {}   // widgetName -> { x, y, scale }
+};
+
+function loadPrefs() {
+  try {
+    return { ...defaultPrefs, ...(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')) };
+  } catch {
+    return { ...defaultPrefs };
+  }
+}
+const prefs = loadPrefs();
+function savePrefs() {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
+}
+
+function triggerHaptic(style = 'light') {
+  if (!prefs.haptics) return;
+  if (window.webkit?.messageHandlers?.haptic) {
+    window.webkit.messageHandlers.haptic.postMessage(style);
+  } else if (navigator.vibrate) {
+    navigator.vibrate(style === 'medium' ? 14 : 7);
+  }
+}
+
 const state = {
   core: null,
   romLoaded: false,
+  loadingBusy: false,
   fbPtr: 0,
   audioPtr: 0,
   mainMemPtr: 0,
@@ -58,11 +97,15 @@ const state = {
   touchX: 0,
   touchY: 0,
   speedMultiplier: 1,
+  holdTurbo: false,
   inCoopLockstep: false,
+  editingLayout: false,
+  selectedWidget: 'DPad',
 
   zoneNames: {},
   localOverworld: null,
   localParty: [],
+  partyRamOff: null,
   prevWorldX: null,
   prevWorldZ: null,
   lastDir: 1,
@@ -77,69 +120,313 @@ const state = {
   activeBattle: null
 };
 
-// ================= DRAWER & HUD CONTROLS =================
+// ================= APPLY SKIN, LAYOUT & CUSTOMIZER =================
+const widgetEls = [...document.querySelectorAll('.ctrl-widget')];
+
+function isLandscapeViewport() {
+  return window.innerWidth > window.innerHeight && window.innerHeight <= 560;
+}
+
+function getActiveWidgetStore() {
+  return isLandscapeViewport() ? prefs.landscapeWidgets : prefs.portraitWidgets;
+}
+
+function applyAppearanceAndLayout() {
+  document.body.dataset.skin = prefs.skin;
+  document.body.dataset.landscape = prefs.landscapeMode;
+  document.documentElement.style.setProperty('--global-btn-scale', (prefs.globalBtnScale / 100).toFixed(3));
+  document.documentElement.style.setProperty('--btn-opacity', (prefs.btnOpacity / 100).toFixed(2));
+  document.documentElement.style.setProperty('--screen-scale', (prefs.screenScale / 100).toFixed(3));
+
+  display.setMode(prefs.shader);
+  document.getElementById('shaderSelect').value = prefs.shader;
+  document.getElementById('landscapeModeSelect').value = prefs.landscapeMode;
+  document.getElementById('rngGlobalScale').value = String(prefs.globalBtnScale);
+  document.getElementById('lblGlobalScale').textContent = `${prefs.globalBtnScale}%`;
+  document.getElementById('rngOpacityTab').value = String(prefs.btnOpacity);
+  document.getElementById('lblOpacityTab').textContent = `${prefs.btnOpacity}%`;
+  document.getElementById('rngEditorOpacity').value = String(prefs.btnOpacity);
+  document.getElementById('lblGlobalOpacity').textContent = `${prefs.btnOpacity}%`;
+  document.getElementById('rngScreenScale').value = String(prefs.screenScale);
+  document.getElementById('lblScreenScale').textContent = `${prefs.screenScale}%`;
+  document.getElementById('chkHaptics').checked = prefs.haptics;
+  document.getElementById('chkAutoRun').checked = prefs.autoRun;
+  document.getElementById('chkEdgeSmooth').checked = prefs.edgeSmooth;
+
+  for (const sw of document.querySelectorAll('[data-skin-pick]')) {
+    sw.classList.toggle('active', sw.dataset.skinPick === prefs.skin);
+  }
+
+  const store = getActiveWidgetStore();
+  for (const el of widgetEls) {
+    const name = el.dataset.widget;
+    const cfg = store[name] || { x: 0, y: 0, scale: 100 };
+    el.style.setProperty('--wx', `${cfg.x || 0}px`);
+    el.style.setProperty('--wy', `${cfg.y || 0}px`);
+    el.style.setProperty('--wscale', ((cfg.scale || 100) / 100).toFixed(3));
+    el.classList.toggle('selected-widget', state.editingLayout && state.selectedWidget === name);
+  }
+
+  const selCfg = store[state.selectedWidget] || { scale: 100 };
+  document.getElementById('lblSelectedWidget').textContent = state.selectedWidget;
+  document.getElementById('lblWidgetScale').textContent = `${selCfg.scale || 100}%`;
+  document.getElementById('rngWidgetScale').value = String(selCfg.scale || 100);
+
+  if (state.core?._setEdgeSmoothing) {
+    state.core._setEdgeSmoothing(prefs.edgeSmooth ? 1 : 0);
+  }
+}
+applyAppearanceAndLayout();
+window.addEventListener('resize', applyAppearanceAndLayout);
+
+// Skin & Display controls
+for (const sw of document.querySelectorAll('[data-skin-pick]')) {
+  sw.addEventListener('click', () => {
+    triggerHaptic('light');
+    prefs.skin = sw.dataset.skinPick;
+    savePrefs();
+    applyAppearanceAndLayout();
+  });
+}
+document.getElementById('shaderSelect').addEventListener('change', (e) => {
+  prefs.shader = e.target.value;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('landscapeModeSelect').addEventListener('change', (e) => {
+  prefs.landscapeMode = e.target.value;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngGlobalScale').addEventListener('input', (e) => {
+  prefs.globalBtnScale = Number(e.target.value);
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngOpacityTab').addEventListener('input', (e) => {
+  prefs.btnOpacity = Number(e.target.value);
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngEditorOpacity').addEventListener('input', (e) => {
+  prefs.btnOpacity = Number(e.target.value);
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngScreenScale').addEventListener('input', (e) => {
+  prefs.screenScale = Number(e.target.value);
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('chkHaptics').addEventListener('change', (e) => {
+  prefs.haptics = e.target.checked;
+  savePrefs();
+  if (prefs.haptics) triggerHaptic('medium');
+});
+document.getElementById('chkAutoRun').addEventListener('change', (e) => {
+  prefs.autoRun = e.target.checked;
+  savePrefs();
+});
+document.getElementById('chkEdgeSmooth').addEventListener('change', (e) => {
+  prefs.edgeSmooth = e.target.checked;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+
+// ================= INTERACTIVE DRAG-AND-DROP BUTTON LAYOUT EDITOR =================
+const layoutEditorBar = document.getElementById('layoutEditorBar');
+
+function setLayoutEditMode(enabled) {
+  state.editingLayout = enabled;
+  document.body.classList.toggle('editing-layout', enabled);
+  layoutEditorBar.classList.toggle('hidden', !enabled);
+  if (enabled) {
+    closeSheet();
+    document.getElementById('homeHubOverlay').classList.add('fade-out');
+  } else if (!state.romLoaded) {
+    document.getElementById('homeHubOverlay').classList.remove('fade-out');
+  }
+  applyAppearanceAndLayout();
+}
+
+document.getElementById('btnEnterLayoutEditor').addEventListener('click', () => setLayoutEditMode(true));
+document.getElementById('btnDoneLayout').addEventListener('click', () => {
+  triggerHaptic('medium');
+  savePrefs();
+  setLayoutEditMode(false);
+});
+document.getElementById('btnResetLayout').addEventListener('click', () => {
+  triggerHaptic('medium');
+  if (isLandscapeViewport()) prefs.landscapeWidgets = {};
+  else prefs.portraitWidgets = {};
+  prefs.globalBtnScale = 100;
+  prefs.btnOpacity = 92;
+  prefs.screenScale = 100;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+document.getElementById('rngWidgetScale').addEventListener('input', (e) => {
+  const store = getActiveWidgetStore();
+  const cur = store[state.selectedWidget] || { x: 0, y: 0, scale: 100 };
+  cur.scale = Number(e.target.value);
+  store[state.selectedWidget] = cur;
+  savePrefs();
+  applyAppearanceAndLayout();
+});
+
+let dragInfo = null;
+for (const el of widgetEls) {
+  el.addEventListener('pointerdown', (e) => {
+    if (!state.editingLayout) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const name = el.dataset.widget;
+    state.selectedWidget = name;
+    const store = getActiveWidgetStore();
+    const cur = store[name] || { x: 0, y: 0, scale: 100 };
+    dragInfo = {
+      name,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: cur.x || 0,
+      origY: cur.y || 0
+    };
+    el.setPointerCapture?.(e.pointerId);
+    triggerHaptic('light');
+    applyAppearanceAndLayout();
+  });
+
+  el.addEventListener('pointermove', (e) => {
+    if (!state.editingLayout || !dragInfo || dragInfo.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    const store = getActiveWidgetStore();
+    const cur = store[dragInfo.name] || { x: 0, y: 0, scale: 100 };
+    cur.x = Math.round(dragInfo.origX + (e.clientX - dragInfo.startX));
+    cur.y = Math.round(dragInfo.origY + (e.clientY - dragInfo.startY));
+    store[dragInfo.name] = cur;
+    el.style.setProperty('--wx', `${cur.x}px`);
+    el.style.setProperty('--wy', `${cur.y}px`);
+  });
+
+  const finishDrag = (e) => {
+    if (!dragInfo || dragInfo.pointerId !== e.pointerId) return;
+    dragInfo = null;
+    savePrefs();
+  };
+  el.addEventListener('pointerup', finishDrag);
+  el.addEventListener('pointercancel', finishDrag);
+}
+
+// ================= TABBED CONTROL SHEET NAVIGATION =================
 const sideDrawer = document.getElementById('sideDrawer');
 const drawerBackdrop = document.getElementById('drawerBackdrop');
 
-function openDrawer(scrollToBattle = false) {
-  sideDrawer.classList.remove('hidden');
-  drawerBackdrop.classList.remove('hidden');
-  if (scrollToBattle) {
-    document.getElementById('battleCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+function switchTab(tabId) {
+  for (const b of document.querySelectorAll('.tab-btn')) {
+    b.classList.toggle('active', b.dataset.tab === tabId);
+  }
+  for (const p of document.querySelectorAll('.tab-pane')) {
+    p.classList.toggle('active', p.id === tabId);
   }
 }
 
-function closeDrawer() {
+function openSheet(tabId = null) {
+  triggerHaptic('light');
+  if (tabId) switchTab(tabId);
+  sideDrawer.classList.remove('hidden');
+  drawerBackdrop.classList.remove('hidden');
+}
+
+function closeSheet() {
   sideDrawer.classList.add('hidden');
   drawerBackdrop.classList.add('hidden');
 }
 
+for (const b of document.querySelectorAll('.tab-btn')) {
+  b.addEventListener('click', () => {
+    triggerHaptic('light');
+    switchTab(b.dataset.tab);
+  });
+}
+
 document.getElementById('btnTogglePanel').addEventListener('click', () => {
-  if (sideDrawer.classList.contains('hidden')) openDrawer(false);
-  else closeDrawer();
+  if (sideDrawer.classList.contains('hidden')) openSheet();
+  else closeSheet();
 });
-document.getElementById('btnRoomQuick').addEventListener('click', () => openDrawer(false));
-document.getElementById('btnQuickBattleSheet').addEventListener('click', () => openDrawer(true));
-document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
-drawerBackdrop.addEventListener('click', closeDrawer);
+document.getElementById('btnHubOpenMenu').addEventListener('click', () => openSheet('tabQuick'));
+document.getElementById('btnHubCoopRoom').addEventListener('click', () => openSheet('tabCoop'));
+document.getElementById('btnQuickBattleSheet').addEventListener('click', () => openSheet('tabCoop'));
+document.getElementById('btnCloseDrawer').addEventListener('click', closeSheet);
+drawerBackdrop.addEventListener('click', closeSheet);
 
-// Landscape screen focus toggle (50/50 vs Big Top Screen)
-document.getElementById('btnLayoutSwap').addEventListener('click', () => {
-  document.body.classList.toggle('landscape-focus');
-});
-
-// Fast-Forward 1-tap cycle (1x -> 2x -> 3x -> 1x) + synced select
+// ================= TURBO (TAP + HOLD) & RTC CLOCK =================
 const speedSelect = document.getElementById('speedSelect');
 const btnFastForward = document.getElementById('btnFastForward');
-function setSpeed(mult) {
-  state.speedMultiplier = mult;
-  speedSelect.value = String(mult);
-  btnFastForward.textContent = `⏩ ${mult}x`;
-  btnFastForward.classList.toggle('active-ff', mult > 1);
+const ffLabel = document.getElementById('ffLabel');
+
+function updateSpeedUi() {
+  const eff = state.holdTurbo ? Math.max(3, state.speedMultiplier) : state.speedMultiplier;
+  ffLabel.textContent = `${eff}x`;
+  btnFastForward.classList.toggle('active-ff', eff > 1);
+  speedSelect.value = String(state.speedMultiplier);
 }
-btnFastForward.addEventListener('click', () => {
-  const next = state.speedMultiplier === 1 ? 2 : (state.speedMultiplier === 2 ? 3 : 1);
-  setSpeed(next);
-});
-speedSelect.addEventListener('change', (e) => setSpeed(Number(e.target.value) || 1));
 
-document.getElementById('shaderSelect').addEventListener('change', (e) => {
-  display.setMode(e.target.value);
+let ffHoldTimer = null;
+let ffWasHeld = false;
+btnFastForward.addEventListener('pointerdown', (e) => {
+  if (state.editingLayout) return;
+  e.stopPropagation();
+  ffWasHeld = false;
+  ffHoldTimer = setTimeout(() => {
+    ffWasHeld = true;
+    state.holdTurbo = true;
+    triggerHaptic('medium');
+    updateSpeedUi();
+  }, 220);
+});
+const endFfPress = () => {
+  if (ffHoldTimer) { clearTimeout(ffHoldTimer); ffHoldTimer = null; }
+  if (ffWasHeld) {
+    state.holdTurbo = false;
+    updateSpeedUi();
+  }
+};
+btnFastForward.addEventListener('pointerup', () => {
+  if (state.editingLayout) return;
+  if (!ffWasHeld) {
+    triggerHaptic('light');
+    state.speedMultiplier = state.speedMultiplier === 1 ? 2 : (state.speedMultiplier === 2 ? 3 : 1);
+  }
+  endFfPress();
+  updateSpeedUi();
+});
+btnFastForward.addEventListener('pointercancel', endFfPress);
+btnFastForward.addEventListener('pointerleave', endFfPress);
+
+speedSelect.addEventListener('change', (e) => {
+  state.speedMultiplier = Number(e.target.value) || 1;
+  updateSpeedUi();
 });
 
-// ================= STEREO AUDIO ENGINE =================
+document.getElementById('rtcClockSelect').addEventListener('change', (e) => {
+  const hrs = Number(e.target.value) || 0;
+  if (state.core?._setClockHours) state.core._setClockHours(hrs);
+});
+
+// ================= STEREO AUDIO ENGINE (FIXED HEAP16 BUFFER VIEW) =================
 let audioCtx = null;
 let audioNode = null;
 let audioEnabled = false;
 
-function initOrToggleAudio() {
+function toggleAudio() {
+  if (state.editingLayout) return;
+  triggerHaptic('light');
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor) return;
   if (!audioCtx) {
     audioCtx = new AudioCtor({ sampleRate: 44100 });
-    if (state.core?._setSampleRate) {
-      state.core._setSampleRate(audioCtx.sampleRate);
-    }
+    if (state.core?._setSampleRate) state.core._setSampleRate(audioCtx.sampleRate);
     audioNode = audioCtx.createScriptProcessor(2048, 0, 2);
     audioNode.onaudioprocess = (ev) => {
       const outL = ev.outputBuffer.getChannelData(0);
@@ -151,12 +438,11 @@ function initOrToggleAudio() {
       }
       const frames = outL.length;
       const got = state.core._fillAudioBuffer(frames);
-      const i16 = state.core.HEAP16;
-      const base = state.audioPtr >> 1;
+      const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, Math.max(got, 1) * 2);
       for (let i = 0; i < frames; i++) {
         if (i < got) {
-          outL[i] = i16[base + i * 2] / 32768.0;
-          outR[i] = i16[base + i * 2 + 1] / 32768.0;
+          outL[i] = i16[i * 2] / 32768.0;
+          outR[i] = i16[i * 2 + 1] / 32768.0;
         } else {
           outL[i] = 0;
           outR[i] = 0;
@@ -167,11 +453,13 @@ function initOrToggleAudio() {
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
   audioEnabled = !audioEnabled;
-  document.getElementById('btnAudio').textContent = audioEnabled ? '🔊' : '🔇';
+  const btn = document.getElementById('btnAudio');
+  btn.classList.toggle('audio-on', audioEnabled);
+  document.getElementById('audioIconText').textContent = audioEnabled ? 'Bật loa' : 'Tắt loa';
 }
-document.getElementById('btnAudio').addEventListener('click', initOrToggleAudio);
+document.getElementById('btnAudio').addEventListener('click', toggleAudio);
 
-// ================= MULTI-TOUCH 8-WAY D-PAD + DIAMOND ABXY + TRIGGERS =================
+// ================= MULTI-TOUCH 8-WAY D-PAD + DIAMOND ABXY + HAPTICS =================
 const dpadZone = document.getElementById('dpadZone');
 const abxyZone = document.getElementById('abxyZone');
 const visUp = document.getElementById('visUp');
@@ -190,9 +478,8 @@ function evalDpadPoint(clientX, clientY, rect) {
   const dx = clientX - cx;
   const dy = clientY - cy;
   const dist = Math.hypot(dx, dy);
-  if (dist < 10 || dist > rect.width * 0.85) return 0;
-  // 8-way angle sectors (45 deg each; diagonals overlap 2 cardinal bits!)
-  const angle = Math.atan2(dy, dx) * (180 / Math.PI); // -180..180 (0=Right, 90=Down, -90=Up)
+  if (dist < rect.width * 0.08 || dist > rect.width * 0.85) return 0;
+  const angle = Math.atan2(dy, dx) * (180 / Math.PI);
   let bits = 0;
   if (angle >= -67.5 && angle <= 67.5) bits |= KEY_BITS.RIGHT;
   if (angle >= 22.5 && angle <= 157.5) bits |= KEY_BITS.DOWN;
@@ -202,13 +489,9 @@ function evalDpadPoint(clientX, clientY, rect) {
 }
 
 function evalAbxyPoint(clientX, clientY, rect) {
-  const relX = (clientX - rect.left) / rect.width;   // 0..1
-  const relY = (clientY - rect.top) / rect.height;   // 0..1
+  const relX = (clientX - rect.left) / rect.width;
+  const relY = (clientY - rect.top) / rect.height;
   if (relX < -0.18 || relX > 1.18 || relY < -0.18 || relY > 1.18) return 0;
-
-  // Normalized button centers in abxyZone (138x134):
-  // X=(0.50, 0.18), Y=(0.17, 0.50), A=(0.83, 0.50), B=(0.50, 0.82)
-  //Generous radius (0.31) allows rocking right thumb across B+A (Run + Talk) simultaneously!
   const centers = [
     [0.50, 0.18, KEY_BITS.X],
     [0.17, 0.50, KEY_BITS.Y],
@@ -217,9 +500,7 @@ function evalAbxyPoint(clientX, clientY, rect) {
   ];
   let bits = 0;
   for (const [bx, by, bit] of centers) {
-    if (Math.hypot(relX - bx, relY - by) <= 0.30) {
-      bits |= bit;
-    }
+    if (Math.hypot(relX - bx, relY - by) <= 0.30) bits |= bit;
   }
   return bits;
 }
@@ -239,10 +520,15 @@ function syncPadVisuals(mask) {
   }
 }
 
-const activeTouches = new Map(); // identifier -> { x, y }
+const activeTouches = new Map();
 let mouseDownPoint = null;
 
 function recomputeGamepadMask() {
+  if (state.editingLayout) {
+    state.padKeysMask = 0;
+    syncPadVisuals(0);
+    return;
+  }
   let mask = 0;
   const dRect = dpadZone.getBoundingClientRect();
   const aRect = abxyZone.getBoundingClientRect();
@@ -260,37 +546,47 @@ function recomputeGamepadMask() {
       }
     }
   }
+
+  // Trigger crisp Taptic vibration whenever a new button bit transitions 0 -> 1!
+  const newlyPressed = mask & (~state.padKeysMask);
+  if (newlyPressed !== 0) {
+    triggerHaptic((newlyPressed & (KEY_BITS.A | KEY_BITS.B | KEY_BITS.X | KEY_BITS.Y)) ? 'medium' : 'light');
+  }
   state.padKeysMask = mask;
   syncPadVisuals(mask);
 }
 
+function isInteractiveNonPadButton(target) {
+  return Boolean(target.closest('#btnTogglePanel, #btnQuickBattleSheet, .quick-strip'));
+}
+
 const controllerDeck = document.getElementById('controllerDeck');
 controllerDeck.addEventListener('touchstart', (e) => {
-  if (e.target.id === 'btnQuickBattleSheet') return;
+  if (state.editingLayout || isInteractiveNonPadButton(e.target)) return;
   e.preventDefault();
   for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
   recomputeGamepadMask();
 }, { passive: false });
 
 controllerDeck.addEventListener('touchmove', (e) => {
-  e.preventDefault();
+  if (state.editingLayout) return;
+  if (activeTouches.size > 0) e.preventDefault();
   for (const t of e.changedTouches) {
     if (activeTouches.has(t.identifier)) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
   }
   recomputeGamepadMask();
 }, { passive: false });
 
-function handleTouchRelease(e) {
+function handleTouchEnd(e) {
   for (const t of e.changedTouches) activeTouches.delete(t.identifier);
   if (e.touches.length === 0) activeTouches.clear();
   recomputeGamepadMask();
 }
-controllerDeck.addEventListener('touchend', handleTouchRelease, { passive: false });
-controllerDeck.addEventListener('touchcancel', handleTouchRelease, { passive: false });
+controllerDeck.addEventListener('touchend', handleTouchEnd, { passive: false });
+controllerDeck.addEventListener('touchcancel', handleTouchEnd, { passive: false });
 
-// Desktop mouse support on onscreen controller
 controllerDeck.addEventListener('mousedown', (e) => {
-  if (e.target.id === 'btnQuickBattleSheet') return;
+  if (state.editingLayout || isInteractiveNonPadButton(e.target)) return;
   mouseDownPoint = { x: e.clientX, y: e.clientY };
   recomputeGamepadMask();
 });
@@ -305,9 +601,8 @@ window.addEventListener('mouseup', () => {
   recomputeGamepadMask();
 });
 
-// Keyboard support (PC / iPad Magic Keyboard)
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   const bit = KEYBOARD_MAP[e.code];
   if (bit) {
     state.kbKeysMask |= bit;
@@ -340,14 +635,20 @@ bottomCanvas.addEventListener('pointermove', (e) => {
 bottomCanvas.addEventListener('pointerup', () => { state.touchActive = false; });
 bottomCanvas.addEventListener('pointercancel', () => { state.touchActive = false; });
 
-// ================= ROM STREAMING + ZERO-RAM BPS AUTO-PATCHER =================
+// ================= CHUNKED ROM LOADER + NATIVE iOS DOCUMENT PICKER =================
 async function ensureCore() {
   if (state.core) return state.core;
   globalThis.wasmReady = () => {};
   const core = await createDesmume({ locateFile: (p) => `/core/${p}` });
   if (audioCtx && core._setSampleRate) core._setSampleRate(audioCtx.sampleRate);
+  if (core._setEdgeSmoothing) core._setEdgeSmoothing(prefs.edgeSmooth ? 1 : 0);
   state.core = core;
   return core;
+}
+
+function setBootProgressText(msg) {
+  document.getElementById('hubRomStatus').textContent = msg;
+  document.getElementById('romStatusText').textContent = msg;
 }
 
 const CRC32_TABLE = (() => {
@@ -363,9 +664,7 @@ const CRC32_TABLE = (() => {
 function crc32Subarray(u8, start, len) {
   let c = 0xffffffff;
   const end = start + len;
-  for (let i = start; i < end; i++) {
-    c = CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
-  }
+  for (let i = start; i < end; i++) c = CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
@@ -374,9 +673,7 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
     const res = await fetch('/patches/boundless-black-2-v1.0.8-coop.bps');
     if (!res.ok) return false;
     const patch = new Uint8Array(await res.arrayBuffer());
-    if (patch.byteLength < 19 || patch[0] !== 0x42 || patch[1] !== 0x50 || patch[2] !== 0x53 || patch[3] !== 0x31) {
-      return false;
-    }
+    if (patch.byteLength < 19 || patch[0] !== 0x42 || patch[1] !== 0x50) return false;
     const dv = new DataView(patch.buffer, patch.byteOffset, patch.byteLength);
     const expectedSrcCrc = dv.getUint32(patch.byteLength - 12, true);
     let pos = 4;
@@ -396,9 +693,7 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
     if (srcSize !== totalSize || dstSize !== totalSize) return false;
     const metaLen = dec();
     pos += metaLen;
-
-    const actualCrc = crc32Subarray(core.HEAPU8, romPtr, totalSize);
-    if (actualCrc !== expectedSrcCrc) return false;
+    if (crc32Subarray(core.HEAPU8, romPtr, totalSize) !== expectedSrcCrc) return false;
 
     let outOff = 0;
     const endActions = patch.byteLength - 12;
@@ -406,15 +701,12 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
       const act = dec();
       const cmd = act & 3;
       const len = (act >>> 2) + 1;
-      if (cmd === 0) {
-        outOff += len;
-      } else if (cmd === 1) {
+      if (cmd === 0) outOff += len;
+      else if (cmd === 1) {
         core.HEAPU8.set(patch.subarray(pos, pos + len), romPtr + outOff);
         pos += len;
         outOff += len;
-      } else {
-        return false;
-      }
+      } else return false;
     }
     return true;
   } catch {
@@ -422,102 +714,260 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
   }
 }
 
-async function loadRomFromStreamOrFile(sourceDesc, totalSize, writeChunksFn) {
-  const statusEl = document.getElementById('romStatusText');
-  const quickBtn = document.getElementById('btnQuickStartRom');
-  statusEl.textContent = `Đang nạp ${sourceDesc} (${(totalSize / 1048576).toFixed(0)} MB)...`;
-  if (quickBtn) quickBtn.textContent = '⏳ Đang khởi động máy DS...';
-
-  const core = await ensureCore();
-
+async function bootPreparedServerRom() {
+  if (state.loadingBusy) return;
+  state.loadingBusy = true;
   try {
-    const savRes = await fetch('/api/save?format=sav');
-    if (savRes.status === 200) {
-      const savBytes = new Uint8Array(await savRes.arrayBuffer());
-      try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
-      document.getElementById('saveStatusText').textContent = `Đã nạp Save riêng (${(savBytes.byteLength / 1024).toFixed(0)} KB).`;
+    setBootProgressText('Đang kiểm tra tệp ROM & bản vá Co-op...');
+    const metaRes = await fetch('/api/rom-meta');
+    if (!metaRes.ok) {
+      state.loadingBusy = false;
+      if (isNativeIOS) {
+        setBootProgressText('Hãy chọn file Boundless Black 2 v1.0.8.nds từ máy bạn (chỉ cần chọn 1 lần đầu)!');
+        window.webkit.messageHandlers.nativePicker.postMessage('rom');
+      } else {
+        setBootProgressText('Chưa thấy ROM cục bộ — hãy bấm "Chọn file .nds"!');
+      }
+      return;
     }
-  } catch {}
+    const meta = await metaRes.json();
+    const bootSize = meta.bootSize;
 
-  const romPtr = core._prepareRomBuffer(totalSize) >>> 0;
-  await writeChunksFn(core, romPtr);
+    setBootProgressText('Đang khởi tạo nhân Nintendo DS JIT...');
+    const core = await ensureCore();
 
-  const rc = core._loadROM(totalSize);
-  if (rc !== 0) {
-    statusEl.textContent = `Lỗi nạp ROM (_loadROM=${rc}). Hãy chọn đúng file Boundless Black 2 v1.0.8.nds.`;
-    if (quickBtn) quickBtn.textContent = '▶ Chơi Ngay (Nạp từ thư mục App)';
-    return;
+    // Load independent save into MEMFS prior to _loadROM so CONTINUE appears immediately
+    try {
+      const savRes = await fetch('/api/save?format=sav');
+      if (savRes.status === 200) {
+        const savBytes = new Uint8Array(await savRes.arrayBuffer());
+        try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
+        document.getElementById('saveStatusText').textContent = `Đã nạp Save riêng (${(savBytes.byteLength / 1024).toFixed(0)} KB).`;
+      }
+    } catch {}
+
+    const romPtr = core._prepareRomBuffer(bootSize) >>> 0;
+    const CHUNK = 16 * 1024 * 1024;
+    for (let offset = 0; offset < bootSize; offset += CHUNK) {
+      const len = Math.min(CHUNK, bootSize - offset);
+      const pct = Math.min(99, Math.round((offset / bootSize) * 100));
+      setBootProgressText(`Đang nạp ${meta.name}: ${pct}%...`);
+      const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}`);
+      if (!chRes.ok) throw new Error(`Lỗi đọc khối ROM tại ${offset}`);
+      const ab = await chRes.arrayBuffer();
+      core.HEAPU8.set(new Uint8Array(ab), romPtr + offset);
+    }
+
+    setBootProgressText('Đang bật nguồn Nintendo DS (100%)...');
+    await new Promise(r => setTimeout(r, 20));
+    const rc = core._loadROM(bootSize);
+    if (rc !== 0) {
+      throw new Error(`_loadROM trả mã lỗi ${rc}. Hãy kiểm tra đúng file ROM .nds!`);
+    }
+
+    state.fbPtr = core._getSymbol(4) >>> 0;
+    state.audioPtr = core._getSymbol(6) >>> 0;
+    state.mainMemPtr = core._getSymbol(7) >>> 0;
+    state.partyRamOff = null;
+    state.romLoaded = true;
+
+    applyActiveActionReplayCheats();
+    document.getElementById('homeHubOverlay').classList.add('fade-out');
+    closeSheet();
+    setBootProgressText(`Đang chạy: ${meta.name}`);
+    refreshSaveStateMetaLabels();
+  } catch (err) {
+    setBootProgressText(`Lỗi khởi động: ${err.message || err}`);
+    alert(`Không thể nạp ROM: ${err.message || err}`);
+  } finally {
+    state.loadingBusy = false;
   }
-
-  state.fbPtr = core._getSymbol(4) >>> 0;
-  state.audioPtr = core._getSymbol(6) >>> 0;
-  state.mainMemPtr = core._getSymbol(7) >>> 0;
-  state.romLoaded = true;
-
-  document.getElementById('bootWelcomeOverlay')?.classList.add('hidden');
-  closeDrawer();
-  statusEl.textContent = `Đang chạy: ${sourceDesc}`;
 }
 
-async function triggerAutoLoadLocalRom() {
-  const res = await fetch('/api/local-rom?patched=1');
-  if (!res.ok) {
-    document.getElementById('romStatusText').textContent = 'Chưa thấy file .nds trong thư mục App; hãy bấm "Chọn file .nds".';
-    openDrawer(false);
-    return;
-  }
-  const len = Number(res.headers.get('Content-Length'));
-  const mode = res.headers.get('X-Rom-Mode') === 'coop-patched-copy'
-    ? 'Boundless Black 2 v1.0.8 (Co-op)'
-    : 'Boundless Black 2 v1.0.8';
-  const reader = res.body.getReader();
-  await loadRomFromStreamOrFile(mode, len, async (core, romPtr) => {
-    let offset = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      core.HEAPU8.set(value, romPtr + offset);
-      offset += value.byteLength;
-    }
-  });
-}
+async function handleBrowserPickedRom(file) {
+  if (!file || state.loadingBusy) return;
+  state.loadingBusy = true;
+  try {
+    setBootProgressText(`Đang khởi tạo core cho ${file.name}...`);
+    const core = await ensureCore();
+    try {
+      const savRes = await fetch('/api/save?format=sav');
+      if (savRes.status === 200) {
+        const savBytes = new Uint8Array(await savRes.arrayBuffer());
+        try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
+      }
+    } catch {}
 
-async function handlePickedRomFile(file) {
-  if (!file) return;
-  let patchedInPlace = false;
-  await loadRomFromStreamOrFile(file.name, file.size, async (core, romPtr) => {
+    const romPtr = core._prepareRomBuffer(file.size) >>> 0;
     const CHUNK = 16 * 1024 * 1024;
     for (let pos = 0; pos < file.size; pos += CHUNK) {
+      const pct = Math.round((pos / file.size) * 100);
+      setBootProgressText(`Đang đọc ${file.name}: ${pct}%...`);
       const ab = await file.slice(pos, Math.min(pos + CHUNK, file.size)).arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + pos);
     }
-    patchedInPlace = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
-  });
-  if (patchedInPlace) {
-    document.getElementById('romStatusText').textContent = `Đang chạy: ${file.name} (Đã tự ghép bản Co-op BPS)`;
+    const patched = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
+    const rc = core._loadROM(file.size);
+    if (rc !== 0) throw new Error(`Mã lỗi _loadROM=${rc}`);
+
+    state.fbPtr = core._getSymbol(4) >>> 0;
+    state.audioPtr = core._getSymbol(6) >>> 0;
+    state.mainMemPtr = core._getSymbol(7) >>> 0;
+    state.partyRamOff = null;
+    state.romLoaded = true;
+
+    applyActiveActionReplayCheats();
+    document.getElementById('homeHubOverlay').classList.add('fade-out');
+    closeSheet();
+    setBootProgressText(`Đang chạy: ${file.name}${patched ? ' (Đã ghép Co-op BPS)' : ''}`);
+    refreshSaveStateMetaLabels();
+  } catch (err) {
+    setBootProgressText(`Lỗi đọc file: ${err.message || err}`);
+    alert(`Lỗi nạp file .nds: ${err.message || err}`);
+  } finally {
+    state.loadingBusy = false;
   }
 }
 
-document.getElementById('btnAutoLoadRom').addEventListener('click', triggerAutoLoadLocalRom);
-document.getElementById('btnQuickStartRom').addEventListener('click', triggerAutoLoadLocalRom);
-document.getElementById('romFileInput').addEventListener('change', (e) => handlePickedRomFile(e.target.files?.[0]));
-document.getElementById('romFileInputQuick').addEventListener('change', (e) => handlePickedRomFile(e.target.files?.[0]));
+// Intercept file pickers on iOS to use native UIDocumentPickerViewController (copies permanently & zero WebKit OOM!)
+for (const inputId of ['romFileInputQuick', 'romFileInput']) {
+  const el = document.getElementById(inputId);
+  el.parentElement.addEventListener('click', (e) => {
+    if (isNativeIOS) {
+      e.preventDefault();
+      triggerHaptic('light');
+      setBootProgressText('Đang mở trình chọn tệp gốc của iOS...');
+      window.webkit.messageHandlers.nativePicker.postMessage('rom');
+    }
+  });
+  el.addEventListener('change', (e) => handleBrowserPickedRom(e.target.files?.[0]));
+}
 
-// ================= SAVE IMPORT / EXPORT =================
-document.getElementById('saveFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  const ab = await file.arrayBuffer();
-  const res = await fetch('/api/save', { method: 'POST', body: ab });
-  const data = await res.json();
-  if (data.ok) {
-    document.getElementById('saveStatusText').textContent = `Đã nhập Save ${file.name}. Hãy nạp lại ROM để vào CONTINUE.`;
+for (const saveId of ['saveFileInputQuick', 'saveFileInput']) {
+  const el = document.getElementById(saveId);
+  el.parentElement.addEventListener('click', (e) => {
+    if (isNativeIOS) {
+      e.preventDefault();
+      triggerHaptic('light');
+      window.webkit.messageHandlers.nativePicker.postMessage('save');
+    }
+  });
+  el.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const ab = await file.arrayBuffer();
+    const res = await fetch('/api/save', { method: 'POST', body: ab });
+    const data = await res.json();
+    if (data.ok) {
+      document.getElementById('saveStatusText').textContent = `Đã nhập Save ${file.name} thành công!`;
+      setBootProgressText(`Đã nhập Save ${file.name} — bấm Vào Game Ngay để chơi tiếp CONTINUE!`);
+    }
+  });
+}
+
+window.__onNativeFileImported = (kind, fileName) => {
+  if (kind === 'rom') {
+    setBootProgressText(`Đã lưu vĩnh viễn ${fileName} vào App! Đang khởi động...`);
+    bootPreparedServerRom();
+  } else if (kind === 'save') {
+    document.getElementById('saveStatusText').textContent = `Đã nhập Save ${fileName} vào App!`;
+    setBootProgressText(`Đã nhập Save ${fileName} — bấm Vào Game Ngay để vào CONTINUE!`);
   }
-});
+};
+
+window.__onNativeFileError = (msg) => {
+  setBootProgressText(`Lỗi nhập tệp: ${msg}`);
+  alert(`Không thể chép tệp: ${msg}`);
+};
+
+document.getElementById('btnQuickStartRom').addEventListener('click', bootPreparedServerRom);
+document.getElementById('btnAutoLoadRom').addEventListener('click', bootPreparedServerRom);
 document.getElementById('btnExportDsv').addEventListener('click', () => { window.location.href = '/api/save?format=dsv'; });
 document.getElementById('btnExportSav').addEventListener('click', () => { window.location.href = '/api/save?format=sav'; });
 
-// ================= LIVE RAM BRIDGE (COORDINATES + PARTY) =================
+// Check on launch if ROM is already stored inside the App!
+fetch('/api/rom-meta').then(r => r.ok ? r.json() : null).then(meta => {
+  if (meta?.ok) {
+    setBootProgressText(`Đã có sẵn ${meta.name} trong App — Bấm Vào Game Ngay!`);
+  } else if (isNativeIOS) {
+    setBootProgressText('Lần đầu: Bấm "Chọn file .nds" để lưu game vào App mãi mãi');
+  }
+}).catch(() => {});
+
+// ================= 4-SLOT INSTANT SAVE STATES (INDEXEDDB) =================
+const STATE_DB_NAME = 'BoundlessEmuSaveStates';
+function openStateDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(STATE_DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('states');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveStateToSlot(slot) {
+  if (!state.romLoaded || !state.core) return alert('Hãy vào game trước khi Lưu Trạng Thái!');
+  triggerHaptic('medium');
+  const sz = state.core._stateSave();
+  if (sz <= 0) return alert('Không thể chụp trạng thái hiện tại.');
+  const ptr = state.core._stateGetPointer(0) >>> 0;
+  const bytes = state.core.HEAPU8.slice(ptr, ptr + sz);
+  const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const db = await openStateDb();
+  await new Promise((res, rej) => {
+    const tx = db.transaction('states', 'readwrite');
+    tx.objectStore('states').put({ bytes, timeStr, updatedAt: Date.now() }, `slot_${slot}`);
+    tx.oncomplete = res;
+    tx.onerror = () => rej(tx.error);
+  });
+  document.getElementById(`slotMeta${slot}`).textContent = timeStr;
+  document.getElementById('stateStatusBadge').textContent = `Đã lưu Ô ${slot} (${timeStr})`;
+}
+
+async function loadStateFromSlot(slot) {
+  if (!state.romLoaded || !state.core) return alert('Hãy vào game trước khi Nạp Trạng Thái!');
+  triggerHaptic('medium');
+  const db = await openStateDb();
+  const entry = await new Promise((res) => {
+    const tx = db.transaction('states', 'readonly');
+    const r = tx.objectStore('states').get(`slot_${slot}`);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => res(null);
+  });
+  if (!entry?.bytes) return alert(`Ô nhớ ${slot} hiện đang trống!`);
+  const ptr = state.core._stateGetPointer(entry.bytes.byteLength) >>> 0;
+  state.core.HEAPU8.set(entry.bytes, ptr);
+  const ok = state.core._stateLoad();
+  if (ok) {
+    state.partyRamOff = null;
+    document.getElementById('stateStatusBadge').textContent = `Đã nạp Ô ${slot}`;
+    closeSheet();
+  }
+}
+
+async function refreshSaveStateMetaLabels() {
+  try {
+    const db = await openStateDb();
+    for (let s = 1; s <= 4; s++) {
+      const tx = db.transaction('states', 'readonly');
+      const r = tx.objectStore('states').get(`slot_${s}`);
+      r.onsuccess = () => {
+        if (r.result?.timeStr) document.getElementById(`slotMeta${s}`).textContent = r.result.timeStr;
+      };
+    }
+  } catch {}
+}
+
+for (const b of document.querySelectorAll('[data-save-slot]')) {
+  b.addEventListener('click', () => saveStateToSlot(Number(b.dataset.saveSlot)));
+}
+for (const b of document.querySelectorAll('[data-load-slot]')) {
+  b.addEventListener('click', () => loadStateFromSlot(Number(b.dataset.loadSlot)));
+}
+document.getElementById('btnQuickSave').addEventListener('click', () => saveStateToSlot(1));
+document.getElementById('btnQuickLoad').addEventListener('click', () => loadStateFromSlot(1));
+
+// ================= CHEAT ENGINE (INSTANT PARTY RAM CHEATS + ACTION REPLAY) =================
 const ORDER_STRINGS = [
   'ABCD', 'ABDC', 'ACBD', 'ACDB', 'ADBC', 'ADCB',
   'BACD', 'BADC', 'BCAD', 'BCDA', 'BDAC', 'BDCA',
@@ -526,52 +976,266 @@ const ORDER_STRINGS = [
 ];
 function lcrng(s) { return (Math.imul(s >>> 0, 0x41C64E6D) + 0x6073) >>> 0; }
 
-function decodeLiveMon(dv, baseOff) {
+function readFullPartyMon(dv, baseOff) {
   const pid = dv.getUint32(baseOff, true);
+  const sanity = dv.getUint16(baseOff + 4, true);
   const chk = dv.getUint16(baseOff + 6, true);
   if (pid === 0 && chk === 0) return null;
-  const dec = new Uint16Array(64);
+  const decShuf = new Uint8Array(128);
+  const decView = new DataView(decShuf.buffer);
   let seed = chk;
-  for (let i = 0; i < 64; i++) {
+  for (let i = 0; i < 128; i += 2) {
     seed = lcrng(seed);
-    dec[i] = (dv.getUint16(baseOff + 8 + i * 2, true) ^ (seed >>> 16)) & 0xFFFF;
+    decView.setUint16(i, (dv.getUint16(baseOff + 8 + i, true) ^ (seed >>> 16)) & 0xFFFF, true);
   }
   const shift = ((pid >>> 13) & 0x1F) % 24;
   const order = ORDER_STRINGS[shift];
-  const unshuf = new Uint16Array(64);
-  let sum = 0;
+  const unshuf = new Uint8Array(128);
   for (let sIdx = 0; sIdx < 4; sIdx++) {
     const lIdx = order.charCodeAt(sIdx) - 65;
-    for (let w = 0; w < 16; w++) {
-      const val = dec[sIdx * 16 + w];
-      unshuf[lIdx * 16 + w] = val;
-      sum = (sum + val) & 0xFFFF;
-    }
+    unshuf.set(decShuf.subarray(sIdx * 32, (sIdx + 1) * 32), lIdx * 32);
   }
+  const uView = new DataView(unshuf.buffer);
+  let sum = 0;
+  for (let i = 0; i < 128; i += 2) sum = (sum + uView.getUint16(i, true)) & 0xFFFF;
   if (sum !== chk) return null;
-  const species = unshuf[0];
+  const species = uView.getUint16(0, true);
   if (species < 1 || species > 2048) return null;
-  const ivFlags = unshuf[24] | (unshuf[25] << 16);
-  const isEgg = ((ivFlags >>> 30) & 1) !== 0;
 
+  const stats = new Uint8Array(84);
+  const sView = new DataView(stats.buffer);
   let pSeed = pid;
-  const st = new Uint16Array(42);
-  for (let i = 0; i < 42; i++) {
+  for (let i = 0; i < 84; i += 2) {
     pSeed = lcrng(pSeed);
-    st[i] = (dv.getUint16(baseOff + 136 + i * 2, true) ^ (pSeed >>> 16)) & 0xFFFF;
+    sView.setUint16(i, (dv.getUint16(baseOff + 136 + i, true) ^ (pSeed >>> 16)) & 0xFFFF, true);
   }
-  return {
-    pid,
-    species,
-    speciesName: `Pokémon #${species}`,
-    level: st[2] & 0xFF,
-    hp: st[3],
-    maxHp: st[4],
-    isEgg
-  };
+
+  return { pid, sanity, species, unshuf, uView, stats, sView };
 }
 
-let cachedPartyRamOff = null;
+function writeFullPartyMon(dv, baseOff, mon) {
+  let newSum = 0;
+  for (let i = 0; i < 128; i += 2) newSum = (newSum + mon.uView.getUint16(i, true)) & 0xFFFF;
+  const shift = ((mon.pid >>> 13) & 0x1F) % 24;
+  const order = ORDER_STRINGS[shift];
+  const shuf = new Uint8Array(128);
+  for (let sIdx = 0; sIdx < 4; sIdx++) {
+    const lIdx = order.charCodeAt(sIdx) - 65;
+    shuf.set(mon.unshuf.subarray(lIdx * 32, (lIdx + 1) * 32), sIdx * 32);
+  }
+  const shufView = new DataView(shuf.buffer);
+
+  dv.setUint32(baseOff, mon.pid >>> 0, true);
+  dv.setUint16(baseOff + 4, mon.sanity & 0xFFFF, true);
+  dv.setUint16(baseOff + 6, newSum, true);
+
+  let seed = newSum;
+  for (let i = 0; i < 128; i += 2) {
+    seed = lcrng(seed);
+    dv.setUint16(baseOff + 8 + i, (shufView.getUint16(i, true) ^ (seed >>> 16)) & 0xFFFF, true);
+  }
+  let pSeed = mon.pid >>> 0;
+  for (let i = 0; i < 84; i += 2) {
+    pSeed = lcrng(pSeed);
+    dv.setUint16(baseOff + 136 + i, (mon.sView.getUint16(i, true) ^ (pSeed >>> 16)) & 0xFFFF, true);
+  }
+}
+
+function mutateLiveParty(mutatorFn, successLabel) {
+  const statusEl = document.getElementById('instantCheatStatus');
+  if (!state.romLoaded || !state.core) {
+    statusEl.textContent = 'Hãy vào game và nhận ít nhất 1 Pokémon trước!';
+    return;
+  }
+  triggerHaptic('medium');
+  pollBw2Ram();
+  if (state.partyRamOff === null) {
+    statusEl.textContent = 'Chưa tìm thấy đội hình Pokémon đang hoạt động (hãy vào bản đồ game trước).';
+    return;
+  }
+  const heap = state.core.HEAPU8;
+  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  const cnt = dv.getUint32(state.partyRamOff + 4, true);
+  let touched = 0;
+  for (let s = 0; s < cnt && s < 6; s++) {
+    const off = state.partyRamOff + 8 + s * 220;
+    const mon = readFullPartyMon(dv, off);
+    if (mon) {
+      const changed = mutatorFn(mon, s);
+      if (changed !== false) {
+        writeFullPartyMon(dv, off, mon);
+        touched++;
+      }
+    }
+  }
+  statusEl.textContent = touched > 0 ? `✓ ${successLabel} (${touched} Pokémon)!` : 'Không có Pokémon nào thay đổi.';
+}
+
+document.getElementById('btnCheatHealParty').addEventListener('click', () => {
+  mutateLiveParty((mon) => {
+    mon.sView.setUint32(0, 0, true); // Clear sleep/poison/burn/paralysis
+    const maxHp = mon.sView.getUint16(8, true);
+    mon.sView.setUint16(6, maxHp, true); // Current HP = Max HP
+    for (let m = 0; m < 4; m++) {
+      if (mon.uView.getUint16(32 + m * 2, true) > 0) mon.unshuf[40 + m] = 40; // Restore PP
+    }
+  }, 'Đã hồi đầy Máu, PP & giải hiệu ứng cả đội');
+});
+
+document.getElementById('btnCheatMaxIv').addEventListener('click', () => {
+  mutateLiveParty((mon) => {
+    const curIvFlags = mon.uView.getUint32(48, true);
+    // Bits 0..29 = 6 x 5-bit IVs (all 31 = 0x3FFFFFFF); preserve bits 30..31 (isEgg & isNicknamed)
+    const nextIvFlags = ((curIvFlags & 0xC0000000) | 0x3FFFFFFF) >>> 0;
+    mon.uView.setUint32(48, nextIvFlags, true);
+  }, 'Đã nâng tối đa 6×31 IV cho cả đội (lên cấp hoặc bỏ vào PC để cập nhật chỉ số)');
+});
+
+document.getElementById('btnCheatMaxFriend').addEventListener('click', () => {
+  mutateLiveParty((mon) => {
+    mon.unshuf[12] = 255;
+  }, 'Đã đặt Độ Thân Thiện = 255 tối đa');
+});
+
+document.getElementById('btnCheatPokerus').addEventListener('click', () => {
+  mutateLiveParty((mon) => {
+    mon.stats[1] = 0x14; // Active Pokerus strain 1, 4 days
+  }, 'Đã kích hoạt Pokérus (nhân đôi EV)');
+});
+
+document.getElementById('btnGiveHeldItem').addEventListener('click', () => {
+  const itemId = Number(document.getElementById('cheatItemSelect').value) || 1;
+  const itemLabel = document.getElementById('cheatItemSelect').selectedOptions[0]?.textContent || 'Item';
+  mutateLiveParty((mon, slot) => {
+    if (slot !== 0) return false;
+    mon.uView.setUint16(2, itemId, true);
+    return true;
+  }, `Đã gắn ${itemLabel} vào Pokémon vị trí #1`);
+});
+
+// Action Replay VBlank Cheat Manager
+const AR_STORAGE_KEY = 'bb2_ar_cheats_v2';
+const DEFAULT_AR_CHEATS = [
+  {
+    id: 'wtw',
+    name: 'Đi Xuyên Tường (Giữ nút SELECT khi đi)',
+    note: 'Giữ SELECT để đi qua vật cản',
+    code: '5219C8D0 FDD8F7C1\n1219C8D4 00001C04\n94000130 FDFF0000\n1219C8D4 00002400\nD2000000 00000000',
+    enabled: false,
+    builtin: true
+  },
+  {
+    id: 'exp2x',
+    name: 'Nhân x2 Kinh Nghiệm (2x EXP)',
+    note: 'Tự động nhân đôi EXP sau trận',
+    code: '521BD73C 0C040400\n021BD740 43442402\nD2000000 00000000',
+    enabled: false,
+    builtin: true
+  },
+  {
+    id: 'exp4x',
+    name: 'Nhân x4 Kinh Nghiệm (4x EXP)',
+    note: 'Tự động nhân 4 lần EXP sau trận',
+    code: '521BD73C 0C040400\n021BD740 43442404\nD2000000 00000000',
+    enabled: false,
+    builtin: true
+  },
+  {
+    id: 'maxmoney',
+    name: 'Max Tiền 9,999,999 ₽ (Bấm SELECT)',
+    note: 'Bấm SELECT để nhận tối đa tiền',
+    code: '94000130 FFFB0000\nB2000024 00000000\n00021560 0098967F\nD2000000 00000000',
+    enabled: false,
+    builtin: true
+  }
+];
+
+function loadArCheats() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AR_STORAGE_KEY) || 'null');
+    if (Array.isArray(saved) && saved.length) return saved;
+  } catch {}
+  return DEFAULT_AR_CHEATS.map(c => ({ ...c }));
+}
+let arCheats = loadArCheats();
+function saveArCheats() {
+  try { localStorage.setItem(AR_STORAGE_KEY, JSON.stringify(arCheats)); } catch {}
+}
+
+function applyActiveActionReplayCheats() {
+  const active = arCheats.filter(c => c.enabled);
+  document.getElementById('arActiveCountBadge').textContent = `${active.length} đang bật`;
+  if (!state.core?._setCheats) return;
+  const combined = active.map(c => c.code.trim()).filter(Boolean).join('\n');
+  const bytes = new TextEncoder().encode(combined + '\0');
+  const ptr = state.core._malloc(bytes.length);
+  state.core.HEAPU8.set(bytes, ptr);
+  state.core._setCheats(ptr);
+  state.core._free(ptr);
+}
+
+function renderArCheatsList() {
+  const wrap = document.getElementById('arCheatList');
+  wrap.innerHTML = arCheats.map((c, idx) => `
+    <div class="ar-item">
+      <div class="ar-info">
+        <strong>${c.name}</strong>
+        <small>${c.note || c.code.split('\n')[0]}</small>
+      </div>
+      <div class="row-gap" style="flex-wrap:nowrap;">
+        ${c.builtin ? '' : `<button class="ar-del-btn" data-ar-del="${idx}" type="button">Xóa</button>`}
+        <input type="checkbox" data-ar-toggle="${idx}" ${c.enabled ? 'checked' : ''} style="width:20px;height:20px;accent-color:#3b82f6;" />
+      </div>
+    </div>
+  `).join('');
+
+  for (const chk of wrap.querySelectorAll('[data-ar-toggle]')) {
+    chk.addEventListener('change', (e) => {
+      triggerHaptic('light');
+      arCheats[Number(chk.dataset.arToggle)].enabled = e.target.checked;
+      saveArCheats();
+      applyActiveActionReplayCheats();
+    });
+  }
+  for (const del of wrap.querySelectorAll('[data-ar-del]')) {
+    del.addEventListener('click', () => {
+      arCheats.splice(Number(del.dataset.arDel), 1);
+      saveArCheats();
+      renderArCheatsList();
+      applyActiveActionReplayCheats();
+    });
+  }
+  applyActiveActionReplayCheats();
+}
+renderArCheatsList();
+
+document.getElementById('btnAddCustomAr').addEventListener('click', () => {
+  const name = document.getElementById('customArName').value.trim() || `Cheat #${arCheats.length + 1}`;
+  const raw = document.getElementById('customArCode').value.trim().toUpperCase();
+  const cleanHex = raw.replace(/[^0-9A-F]/g, '');
+  if (cleanHex.length < 16 || cleanHex.length % 16 !== 0) {
+    return alert('Mã Action Replay phải gồm các cặp 8 ký tự Hex (XXXXXXXX YYYYYYYY)!');
+  }
+  const formattedLines = [];
+  for (let i = 0; i < cleanHex.length; i += 16) {
+    formattedLines.push(`${cleanHex.slice(i, i + 8)} ${cleanHex.slice(i + 8, i + 16)}`);
+  }
+  arCheats.push({
+    id: 'custom_' + Date.now(),
+    name,
+    note: `${formattedLines.length} dòng mã AR`,
+    code: formattedLines.join('\n'),
+    enabled: true,
+    builtin: false
+  });
+  document.getElementById('customArName').value = '';
+  document.getElementById('customArCode').value = '';
+  saveArCheats();
+  renderArCheatsList();
+  triggerHaptic('medium');
+});
+
+// ================= LIVE RAM BRIDGE (COORDINATES + PARTY) =================
 function pollBw2Ram() {
   if (!state.romLoaded || !state.core) return;
   const heap = state.core.HEAPU8;
@@ -636,46 +1300,65 @@ function pollBw2Ram() {
   };
 
   const hudTag = document.getElementById('hudLocationTag');
-  if (valid) {
+  if (valid && state.myPlayerId) {
     hudTag.classList.remove('hidden');
     hudTag.textContent = `${placeName} (${tileX}, ${tileZ})`;
+  } else {
+    hudTag.classList.add('hidden');
   }
 
-  if (cachedPartyRamOff === null) {
+  if (state.partyRamOff === null) {
     for (let off = 0x20C000; off < 0x228000; off += 4) {
       if (dv.getUint32(off, true) === 6) {
         const cnt = dv.getUint32(off + 4, true);
-        if (cnt >= 1 && cnt <= 6 && decodeLiveMon(dv, off + 8)) {
-          cachedPartyRamOff = off;
+        if (cnt >= 1 && cnt <= 6 && readFullPartyMon(dv, off + 8)) {
+          state.partyRamOff = off;
           break;
         }
       }
     }
   }
-  if (cachedPartyRamOff !== null) {
-    const cnt = dv.getUint32(cachedPartyRamOff + 4, true);
+  if (state.partyRamOff !== null) {
+    const cnt = dv.getUint32(state.partyRamOff + 4, true);
     if (cnt >= 1 && cnt <= 6) {
       const party = [];
       for (let s = 0; s < cnt; s++) {
-        const m = decodeLiveMon(dv, cachedPartyRamOff + 8 + s * 220);
-        if (m) party.push({ slot: s, ...m });
+        const m = readFullPartyMon(dv, state.partyRamOff + 8 + s * 220);
+        if (m) {
+          const ivFlags = m.uView.getUint32(48, true);
+          party.push({
+            slot: s,
+            pid: m.pid,
+            species: m.species,
+            speciesName: `Pokémon #${m.species}`,
+            level: m.stats[4],
+            hp: m.sView.getUint16(6, true),
+            maxHp: m.sView.getUint16(8, true),
+            isEgg: ((ivFlags >>> 30) & 1) !== 0
+          });
+        }
       }
       state.localParty = party;
     }
   }
 }
 
-// ================= MAIN 60HZ LOOP =================
+// ================= MAIN 60HZ EMULATION LOOP =================
 let frameCounter = 0;
 function tickFrame() {
   requestAnimationFrame(tickFrame);
   if (!state.romLoaded || !state.core) return;
 
-  const combinedKeys = state.kbKeysMask | state.padKeysMask;
-  const steps = state.inCoopLockstep ? 1 : state.speedMultiplier;
-  for (let s = 0; s < steps; s++) {
+  let combinedKeys = state.kbKeysMask | state.padKeysMask;
+  const dpadPressed = (combinedKeys & (KEY_BITS.UP | KEY_BITS.DOWN | KEY_BITS.LEFT | KEY_BITS.RIGHT)) !== 0;
+  if (prefs.autoRun && dpadPressed && state.localOverworld?.valid && !state.localOverworld?.inBattle) {
+    combinedKeys |= KEY_BITS.B;
+  }
+
+  const effSpeed = state.inCoopLockstep ? 1 : (state.holdTurbo ? Math.max(3, state.speedMultiplier) : state.speedMultiplier);
+  for (let s = 0; s < effSpeed; s++) {
     state.core._runFrame(
-      s === steps - 1 ? 1 : 0,
+      s === effSpeed - 1 ? 1 : 0,
       combinedKeys,
       state.touchActive ? 1 : 0,
       state.touchX,
@@ -711,14 +1394,14 @@ function tickFrame() {
     const copy = heap.slice(ptr, ptr + sz);
     fetch('/api/save', { method: 'POST', body: copy }).then(r => r.json()).then(d => {
       if (d.ok) {
-        document.getElementById('saveStatusText').textContent = `Đã lưu Save lúc ${new Date().toLocaleTimeString()} (SHA: ${d.sha256.slice(0, 8)}).`;
+        document.getElementById('saveStatusText').textContent = `Đã tự lưu Save lúc ${new Date().toLocaleTimeString()} (SHA: ${d.sha256.slice(0, 8)}).`;
       }
     }).catch(() => {});
   }
 }
 requestAnimationFrame(tickFrame);
 
-// ================= P2P ROOM & FLOATING INVITE TOAST =================
+// ================= P2P CO-OP ROOM & BATTLE COORDINATOR =================
 async function initNetworkFeed() {
   try {
     const infoRes = await fetch('/api/network-info');
@@ -743,7 +1426,7 @@ initNetworkFeed();
 function renderLanRooms(rooms) {
   const el = document.getElementById('lanRoomsList');
   if (!rooms.length) {
-    el.textContent = 'Chưa thấy phòng nào đang mở trên Wi-Fi / VPN. Hãy bấm Tạo Phòng hoặc nhập IP:Port.';
+    el.textContent = 'Chưa thấy phòng nào trên Wi-Fi / VPN. Hãy bấm Tạo Phòng Mới hoặc nhập IP:Port.';
     return;
   }
   el.innerHTML = rooms.map(r => `
@@ -766,10 +1449,7 @@ document.getElementById('btnHostRoom').addEventListener('click', async () => {
     body: JSON.stringify({ playerName, port, roomName: `Phòng ${playerName}` })
   });
   const data = await res.json();
-  if (!data.ok) {
-    alert(`Không thể mở cổng ${port}: ${data.error}`);
-    return;
-  }
+  if (!data.ok) return alert(`Không thể mở cổng ${port}: ${data.error}`);
   renderHostEndpoints(data.host.endpoints || [], data.host.port);
   applyWelcome(data.welcome);
 });
@@ -782,17 +1462,14 @@ async function joinRoomByTarget(codeOrEndpoint) {
     body: JSON.stringify({ playerName, codeOrEndpoint })
   });
   const data = await res.json();
-  if (!data.ok) {
-    alert(`Không thể vào phòng (${data.code}): ${data.error}`);
-    return;
-  }
+  if (!data.ok) return alert(`Không thể vào phòng (${data.code}): ${data.error}`);
   document.getElementById('hostEndpointsBox').innerHTML = `<div>Đã nối tới Host: <code>${data.target}</code></div>`;
   applyWelcome(data.welcome);
 }
 
 document.getElementById('btnJoinRoom').addEventListener('click', () => {
   const val = document.getElementById('joinCodeInput').value.trim();
-  if (!val) return alert('Hãy nhập Mã phòng hoặc IP:Port (vd 192.168.1.10:7777)!');
+  if (!val) return alert('Hãy nhập Mã phòng hoặc IP:Port!');
   joinRoomByTarget(val);
 });
 
@@ -807,7 +1484,7 @@ function renderHostEndpoints(endpoints, port) {
     box.innerHTML = `<div>Đang mở cổng TCP <code>0.0.0.0:${port}</code></div>`;
     return;
   }
-  box.innerHTML = `<div class="sub-hdr" style="margin-top:0;">Gửi Mã hoặc IP này cho bạn bè:</div>` +
+  box.innerHTML = `<div class="sub-hdr" style="margin-top:0;">Chia sẻ Mã phòng / IP cho bạn bè:</div>` +
     endpoints.map(ep => `
       <div class="ep-row">
         <span><strong>${ep.kind}</strong>: <code>${ep.endpoint}</code><br/><small>Mã: <code>${ep.roomCode}</code></small></span>
@@ -816,13 +1493,20 @@ function renderHostEndpoints(endpoints, port) {
     `).join('');
 }
 
+function setOnlineIndicators(isOnline, labelText) {
+  document.getElementById('netDot').classList.toggle('online', isOnline);
+  document.getElementById('miniCoopDot').classList.toggle('online', isOnline);
+  document.getElementById('hubNetDot').classList.toggle('online', isOnline);
+  document.getElementById('roomPill').textContent = labelText;
+  document.getElementById('hubRoomLabel').textContent = isOnline ? `Đang trong ${labelText}` : 'Phòng Co-op Wi-Fi / VPN (Đang Offline)';
+}
+
 function applyWelcome(welcome) {
   state.myPlayerId = welcome.playerId;
   state.mySlot = welcome.slot;
   state.myRole = welcome.role;
   document.getElementById('notConnectedBox').classList.add('hidden');
   document.getElementById('connectedRoomBox').classList.remove('hidden');
-  document.getElementById('netDot').classList.add('online');
   updateRoomRoster(welcome.room);
 }
 
@@ -834,22 +1518,21 @@ function resetRoomUi() {
   state.inCoopLockstep = false;
   document.getElementById('notConnectedBox').classList.remove('hidden');
   document.getElementById('connectedRoomBox').classList.add('hidden');
-  document.getElementById('netDot').classList.remove('online');
-  document.getElementById('roomPill').textContent = 'Solo · Offline';
+  setOnlineIndicators(false, 'Co-op');
 }
 
 function updateRoomRoster(room) {
   if (!room) return;
   state.roomState = room;
   document.getElementById('memberCount').textContent = String(room.members.length);
-  document.getElementById('roomPill').textContent = `${room.roomName} (${room.members.length}/3)`;
+  setOnlineIndicators(true, `${room.members.length}/3 Online`);
 
   const ul = document.getElementById('roomMembersList');
   ul.innerHTML = room.members.map(m => {
     const isMe = m.playerId === state.myPlayerId;
-    const roleTag = m.role === 'host' ? '👑 Chủ phòng' : (m.role === 'waiting' ? '⏳ Đang chờ' : '🎮 Khách');
+    const roleTag = m.role === 'host' ? 'Chủ phòng' : (m.role === 'waiting' ? 'Đang chờ' : 'Khách');
     const loc = m.overworld?.placeName || 'Chưa vào map';
-    const conn = !m.connected ? '⚠️ Mất mạng' : (m.inBackground ? '🌙 Ở nền' : '🟢 Online');
+    const conn = !m.connected ? 'Mất mạng' : (m.inBackground ? 'Ở nền' : 'Online');
     return `<li class="member-item">
       <span><strong>${m.name}</strong> ${isMe ? '(Bạn)' : ''} · ${roleTag}<br/><small style="color:#94a3b8">${loc} (${m.overworld?.x ?? 0}, ${m.overworld?.z ?? 0})</small></span>
       <span>${conn}</span>
@@ -868,11 +1551,12 @@ function updateRoomRoster(room) {
 }
 
 function showInviteBannerEverywhere(msg) {
+  triggerHaptic('medium');
   const html = `
-    <div style="margin-bottom:8px;">⚔️ <strong>${msg.fromName}</strong> mời đánh Co-op (${msg.encounter?.kind === 'wild' ? 'Wild Pokémon' : 'Trainer'} · <strong>${msg.difficulty}</strong>)!</div>
+    <div style="margin-bottom:8px;"><strong>${msg.fromName}</strong> mời đánh Co-op (${msg.encounter?.kind === 'wild' ? 'Wild Pokémon' : 'Trainer'} · <strong>${msg.difficulty}</strong>)</div>
     <div class="row-gap">
-      <button class="btn-primary js-acc-inv" type="button" style="padding:6px 12px;border-radius:7px;border:none;color:#fff;font-weight:700;">Đồng ý</button>
-      <button class="btn-danger js-dec-inv" type="button" style="padding:6px 12px;border-radius:7px;border:none;color:#fff;font-weight:700;">Từ chối</button>
+      <button class="btn-primary js-acc-inv" type="button">Đồng ý</button>
+      <button class="btn-danger js-dec-inv" type="button">Từ chối</button>
     </div>
   `;
   const box = document.getElementById('incomingInviteBox');
@@ -886,7 +1570,7 @@ function showInviteBannerEverywhere(msg) {
     box.classList.add('hidden');
     toast.classList.add('hidden');
     sendP2p({ type: 'BATTLE_INVITE_RESPONSE', inviteId: msg.inviteId, decision });
-    if (decision === 'accept') openDrawer(true);
+    if (decision === 'accept') openSheet('tabCoop');
   };
   for (const b of document.querySelectorAll('.js-acc-inv')) b.onclick = () => respond('accept');
   for (const b of document.querySelectorAll('.js-dec-inv')) b.onclick = () => respond('decline');
@@ -896,12 +1580,7 @@ function handleP2pMessage(type, msg) {
   if (type === 'ROOM_SNAPSHOT') {
     updateRoomRoster(msg.room);
   } else if (type === 'PEER_OVERWORLD') {
-    state.peersMap.set(msg.playerId, {
-      playerId: msg.playerId,
-      slot: msg.slot,
-      name: msg.name,
-      overworld: msg.overworld
-    });
+    state.peersMap.set(msg.playerId, { playerId: msg.playerId, slot: msg.slot, name: msg.name, overworld: msg.overworld });
   } else if (type === 'BATTLE_INVITE_INCOMING') {
     showInviteBannerEverywhere(msg);
   } else if (type === 'BATTLE_PREPARE_TEAM') {
@@ -911,32 +1590,31 @@ function handleP2pMessage(type, msg) {
     document.getElementById('initiateBattleBox').classList.add('hidden');
     document.getElementById('teamSelectBox').classList.remove('hidden');
     document.getElementById('teamSelectHeader').textContent =
-      `${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (tối đa 2 con/người)' : 'Double 2 Người (tối đa 3 con/người)'} · ${msg.difficulty}`;
+      `${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (2 con/người)' : 'Double 2 Người (3 con/người)'} · ${msg.difficulty}`;
     renderPartyCheckboxes(msg.maxSlotsPerPlayer);
-    openDrawer(true);
+    openSheet('tabCoop');
   } else if (type === 'BATTLE_TEAM_STATUS') {
     document.getElementById('peerTeamStatus').textContent =
-      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✅ Sẵn sàng (${s.count} con)` : '⏳ Đang chọn...'}`).join(' | ');
+      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `Sẵn sàng (${s.count} con)` : 'Đang chọn...'}`).join(' | ');
   } else if (type === 'BATTLE_LOAD_STAGE') {
     document.getElementById('teamSelectBox').classList.add('hidden');
     sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false });
   } else if (type === 'BATTLE_START_TURN') {
     document.getElementById('activeTurnBox').classList.remove('hidden');
-    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.turn} — Chọn hành động`;
+    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.turn}`;
     document.getElementById('turnResolutionLog').innerHTML = '';
   } else if (type === 'BATTLE_TURN_RESOLVED') {
     state.activeBattle.turn = msg.nextTurn;
     document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.nextTurn}`;
     const log = document.getElementById('turnResolutionLog');
     const capText = msg.captureOutcome
-      ? (msg.captureOutcome.caught ? `🎉 ${msg.captureOutcome.catcherPlayerId} bắt trúng!` : `${msg.captureOutcome.catcherPlayerId} ném trượt!`)
+      ? (msg.captureOutcome.caught ? `${msg.captureOutcome.catcherPlayerId} bắt trúng!` : `${msg.captureOutcome.catcherPlayerId} trượt!`)
       : '';
     log.innerHTML += `<div>[L${msg.turn}] ${msg.actions.map(a => `${a.playerId}:${a.command.action}${a.cancelledReason ? '(hoàn bóng)' : ''}`).join(', ')} ${capText}</div>`;
   } else if (type === 'BATTLE_FINAL_RESULT') {
     state.inCoopLockstep = false;
     document.getElementById('activeTurnBox').classList.add('hidden');
-    const myReceipt = msg.perPlayerReceipts?.[state.myPlayerId];
-    commitBattleResultToIndependentSave(msg.battleId, myReceipt);
+    commitBattleResultToIndependentSave(msg.battleId, msg.perPlayerReceipts?.[state.myPlayerId]);
   } else if (type === 'BATTLE_SAFE_ABORT') {
     state.inCoopLockstep = false;
     state.activeBattle = null;
@@ -954,7 +1632,6 @@ function sendP2p(payload) {
   });
 }
 
-// ================= BATTLE COORDINATOR CONTROLS =================
 document.getElementById('btnTriggerCoopBattle').addEventListener('click', () => {
   document.getElementById('initiateBattleBox').classList.toggle('hidden');
 });
@@ -963,14 +1640,17 @@ document.getElementById('btnCancelInitiate').addEventListener('click', () => {
 });
 document.getElementById('btnPlaySoloNow').addEventListener('click', () => {
   document.getElementById('initiateBattleBox').classList.add('hidden');
-  closeDrawer();
+  closeSheet();
 });
 document.getElementById('btnSendCoopInvite').addEventListener('click', () => {
-  const kind = document.getElementById('encKindSelect').value;
-  const difficulty = document.getElementById('encDiffSelect').value;
   sendP2p({
     type: 'BATTLE_INVITE_REQUEST',
-    encounter: { kind, difficulty, wildCount: 1, requiresEqualProgression: false }
+    encounter: {
+      kind: document.getElementById('encKindSelect').value,
+      difficulty: document.getElementById('encDiffSelect').value,
+      wildCount: 1,
+      requiresEqualProgression: false
+    }
   });
 });
 
@@ -1002,11 +1682,10 @@ document.getElementById('btnConfirmTeamReady').addEventListener('click', () => {
   const party = state.localParty.length
     ? state.localParty
     : [{ slot: 0, species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }];
-  const chosen = collectChosenParty(party, state.activeBattle?.maxSlotsPerPlayer || 3);
   sendP2p({
     type: 'BATTLE_TEAM_SELECT',
     battleId: state.activeBattle.battleId,
-    selectedParty: chosen,
+    selectedParty: collectChosenParty(party, state.activeBattle?.maxSlotsPerPlayer || 3),
     ready: true
   });
 });
@@ -1071,8 +1750,7 @@ async function commitBattleResultToIndependentSave(battleId, receipt) {
   });
   const data = await res.json();
   if (data.ok) {
-    document.getElementById('saveStatusText').textContent =
-      `Đã chốt Save trận ${battleId} (SHA: ${data.postApplySha256.slice(0, 8)}).`;
+    document.getElementById('saveStatusText').textContent = `Đã chốt Save trận ${battleId} (SHA: ${data.sha256?.slice(0, 8) || data.postApplySha256?.slice(0, 8)}).`;
   }
 }
 
