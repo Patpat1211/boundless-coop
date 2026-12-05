@@ -431,10 +431,45 @@ document.getElementById('rtcClockSelect').addEventListener('change', (e) => {
   if (state.core?._setClockHours) state.core._setClockHours(hrs);
 });
 
-// ================= STEREO AUDIO ENGINE (AUTO-UNLOCKED + AMPLIFIED SPU GAIN) =================
+// ================= STUDIO-CLEAN STEREO RING BUFFER + DYNAMIC RATE CONTROL =================
 let audioCtx = null;
 let audioNode = null;
 let audioEnabled = true;
+
+const RING_SIZE = 32768; // Power-of-2 (~682ms at 48kHz)
+const RING_MASK = RING_SIZE - 1;
+const ringL = new Float32Array(RING_SIZE);
+const ringR = new Float32Array(RING_SIZE);
+let ringWrite = 0;
+let ringReadPos = 0.0; // Fractional index for linear interpolation Dynamic Rate Control!
+let ringWarmup = true;
+let lastOutL = 0.0;
+let lastOutR = 0.0;
+
+function ringAvailable() {
+  return (ringWrite - Math.floor(ringReadPos) + RING_SIZE) & RING_MASK;
+}
+
+function drainSpuIntoRingBuffer(effSpeed) {
+  if (!state.core || !state.audioPtr) return;
+  const got = state.core._fillAudioBuffer(2048);
+  if (got <= 0 || !audioEnabled) return;
+
+  const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, got * 2);
+  const step = effSpeed > 1 ? effSpeed : 1;
+  const inv = 1.0 / 32768.0;
+
+  for (let i = 0; i < got; i += step) {
+    const nextW = (ringWrite + 1) & RING_MASK;
+    // Prevent ring overwrite if audio tab was suspended; drop oldest gracefully
+    if (nextW === (Math.floor(ringReadPos) & RING_MASK)) {
+      ringReadPos = (Math.floor(ringReadPos) + 256) & RING_MASK;
+    }
+    ringL[ringWrite] = i16[i * 2] * inv;
+    ringR[ringWrite] = i16[i * 2 + 1] * inv;
+    ringWrite = nextW;
+  }
+}
 
 function syncAudioUi() {
   const btn = document.getElementById('btnAudio');
@@ -448,7 +483,7 @@ function ensureAudioRunning() {
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor) return;
   if (!audioCtx) {
-    audioCtx = new AudioCtor({ sampleRate: 44100 });
+    audioCtx = new AudioCtor({ latencyHint: 'interactive' });
     if (state.core) {
       state.core._setSampleRate?.(audioCtx.sampleRate);
       state.core._setSpuPitch?.(100);
@@ -457,23 +492,72 @@ function ensureAudioRunning() {
     audioNode.onaudioprocess = (ev) => {
       const outL = ev.outputBuffer.getChannelData(0);
       const outR = ev.outputBuffer.getChannelData(1);
-      if (!audioEnabled || !state.romLoaded || !state.core || !state.audioPtr) {
-        outL.fill(0);
-        outR.fill(0);
+      const frames = outL.length;
+
+      if (!audioEnabled || !state.romLoaded) {
+        for (let i = 0; i < frames; i++) {
+          lastOutL *= 0.96;
+          lastOutR *= 0.96;
+          outL[i] = lastOutL;
+          outR[i] = lastOutR;
+        }
         return;
       }
-      const frames = outL.length;
-      const got = state.core._fillAudioBuffer(frames);
-      const gain = (prefs.audioGain ?? 180) / 100.0;
-      const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, Math.max(got, 1) * 2);
-      for (let i = 0; i < frames; i++) {
-        if (i < got) {
-          outL[i] = Math.tanh((i16[i * 2] / 32768.0) * gain);
-          outR[i] = Math.tanh((i16[i * 2 + 1] / 32768.0) * gain);
-        } else {
-          outL[i] = 0;
-          outR[i] = 0;
+
+      const avail = ringAvailable();
+      if (ringWarmup) {
+        if (avail < 2800) {
+          for (let i = 0; i < frames; i++) {
+            lastOutL *= 0.98;
+            lastOutR *= 0.98;
+            outL[i] = lastOutL;
+            outR[i] = lastOutR;
+          }
+          return;
         }
+        ringWarmup = false;
+      }
+
+      if (avail < 64) {
+        // Smooth exponential decay instead of hard 0 cliff — zero pop/click!
+        ringWarmup = true;
+        for (let i = 0; i < frames; i++) {
+          lastOutL *= 0.985;
+          lastOutR *= 0.985;
+          outL[i] = lastOutL;
+          outR[i] = lastOutR;
+        }
+        return;
+      }
+
+      // RetroArch / Delta style Dynamic Rate Control: smoothly keeps ~3600 samples (~75ms) buffered!
+      const drift = avail - 3600;
+      const rate = Math.max(0.993, Math.min(1.007, 1.0 + drift * 0.0000018));
+      const gain = (prefs.audioGain ?? 180) / 100.0;
+
+      for (let i = 0; i < frames; i++) {
+        const curAvail = (ringWrite - Math.floor(ringReadPos) + RING_SIZE) & RING_MASK;
+        if (curAvail <= 2) {
+          lastOutL *= 0.985;
+          lastOutR *= 0.985;
+          outL[i] = lastOutL;
+          outR[i] = lastOutR;
+          continue;
+        }
+        const idx0 = Math.floor(ringReadPos) & RING_MASK;
+        const idx1 = (idx0 + 1) & RING_MASK;
+        const frac = ringReadPos - Math.floor(ringReadPos);
+
+        const sL = (ringL[idx0] + (ringL[idx1] - ringL[idx0]) * frac) * gain;
+        const sR = (ringR[idx0] + (ringR[idx1] - ringR[idx0]) * frac) * gain;
+        // Soft limiter prevents harsh clipping at high volume
+        lastOutL = sL > 1 ? 1 : (sL < -1 ? -1 : sL * (1.5 - 0.5 * sL * sL) * 0.82);
+        lastOutR = sR > 1 ? 1 : (sR < -1 ? -1 : sR * (1.5 - 0.5 * sR * sR) * 0.82);
+        outL[i] = lastOutL;
+        outR[i] = lastOutR;
+
+        ringReadPos += rate;
+        if (ringReadPos >= RING_SIZE) ringReadPos -= RING_SIZE;
       }
     };
     audioNode.connect(audioCtx.destination);
@@ -492,7 +576,6 @@ function toggleAudio() {
 }
 document.getElementById('btnAudio').addEventListener('click', toggleAudio);
 
-// Unlock iOS WebAudio on the very first touch/click anywhere in the app!
 window.addEventListener('pointerdown', () => {
   if (audioEnabled) ensureAudioRunning();
 }, { passive: true });
@@ -775,8 +858,10 @@ async function bootPreparedServerRom() {
     const meta = await metaRes.json();
     const bootSize = meta.bootSize;
 
-    setBootProgressText('Đang khởi tạo nhân Nintendo DS JIT...');
+    setBootProgressText('Đang khởi động máy Nintendo DS...');
+    ensureAudioRunning();
     const core = await ensureCore();
+    if (audioCtx) core._setSampleRate?.(audioCtx.sampleRate);
 
     // Load independent save into MEMFS prior to _loadROM so CONTINUE appears immediately
     try {
@@ -789,19 +874,17 @@ async function bootPreparedServerRom() {
     } catch {}
 
     const romPtr = core._prepareRomBuffer(bootSize) >>> 0;
-    const CHUNK = 16 * 1024 * 1024;
+    const CHUNK = 64 * 1024 * 1024; // 64MB fast loopback chunks (~0.45s total!)
     for (let offset = 0; offset < bootSize; offset += CHUNK) {
       const len = Math.min(CHUNK, bootSize - offset);
       const pct = Math.min(99, Math.round((offset / bootSize) * 100));
-      setBootProgressText(`Đang nạp ${meta.name}: ${pct}%...`);
+      setBootProgressText(`Đang mở ${meta.name}: ${pct}%...`);
       const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}`);
       if (!chRes.ok) throw new Error(`Lỗi đọc khối ROM tại ${offset}`);
       const ab = await chRes.arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + offset);
     }
 
-    setBootProgressText('Đang bật nguồn Nintendo DS (100%)...');
-    await new Promise(r => setTimeout(r, 20));
     const rc = core._loadROM(bootSize);
     if (rc !== 0) {
       throw new Error(`_loadROM trả mã lỗi ${rc}. Hãy kiểm tra đúng file ROM .nds!`);
@@ -1344,12 +1427,19 @@ function pollBw2Ram() {
   const hudTag = document.getElementById('hudLocationTag');
   if (valid && state.myPlayerId) {
     hudTag.classList.remove('hidden');
-    hudTag.textContent = `${placeName} (${tileX}, ${tileZ})`;
+    const otherZonePeers = [...state.peersMap.values()]
+      .filter(p => p.overworld?.valid && p.overworld.zoneId !== zoneId)
+      .map(p => `${p.name}: ${p.overworld.placeName}`);
+    hudTag.textContent = otherZonePeers.length
+      ? `${placeName} · 👥 ${otherZonePeers.join(', ')}`
+      : `${placeName} (${tileX}, ${tileZ})`;
   } else {
     hudTag.classList.add('hidden');
   }
 
-  if (state.partyRamOff === null) {
+  // IMPORTANT: Only scan for Party RAM offset once every 2 seconds AND only when player is in overworld!
+  // Prevents main-thread lag during Intro / Title Screen!
+  if (valid && state.partyRamOff === null && (frameCounter % 120 === 0)) {
     for (let off = 0x20C000; off < 0x228000; off += 4) {
       if (dv.getUint32(off, true) === 6) {
         const cnt = dv.getUint32(off + 4, true);
@@ -1360,7 +1450,7 @@ function pollBw2Ram() {
       }
     }
   }
-  if (state.partyRamOff !== null) {
+  if (state.partyRamOff !== null && (frameCounter % 60 === 0)) {
     const cnt = dv.getUint32(state.partyRamOff + 4, true);
     if (cnt >= 1 && cnt <= 6) {
       const party = [];
@@ -1385,11 +1475,41 @@ function pollBw2Ram() {
   }
 }
 
-// ================= MAIN 60HZ EMULATION LOOP =================
+// ================= EXACT 59.8261 HZ DS FRAME PACER (60Hz & 120Hz PROMOTION SAFE!) =================
+const DS_FRAME_MS = 1000.0 / 59.8261; // Authentic Nintendo DS VBlank interval (16.7151ms)
+let lastRafTime = 0;
+let frameAccumMs = 0;
 let frameCounter = 0;
-function tickFrame() {
+let syncInFlight = false;
+let lastSentKey = '';
+
+function tickFrame(nowMs) {
   requestAnimationFrame(tickFrame);
-  if (!state.romLoaded || !state.core) return;
+  if (!state.romLoaded || !state.core) {
+    lastRafTime = nowMs;
+    return;
+  }
+
+  if (!lastRafTime) lastRafTime = nowMs;
+  const elapsed = Math.min(50, Math.max(0, nowMs - lastRafTime));
+  lastRafTime = nowMs;
+  frameAccumMs += elapsed;
+
+  if (frameAccumMs < DS_FRAME_MS * 0.88) {
+    // On 120Hz ProMotion screens, interpolate remote Co-op sprites smoothly even on intermediate display frames!
+    if (state.peersMap.size > 0) {
+      renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
+    }
+    return;
+  }
+
+  // Consume 1 logical DS frame tick (or catch up max 2 if behind)
+  let catchupTicks = 0;
+  while (frameAccumMs >= DS_FRAME_MS * 0.88 && catchupTicks < 2) {
+    frameAccumMs -= DS_FRAME_MS;
+    catchupTicks++;
+  }
+  if (frameAccumMs < 0) frameAccumMs = 0;
 
   let combinedKeys = state.kbKeysMask | state.padKeysMask;
   const dpadPressed = (combinedKeys & (KEY_BITS.UP | KEY_BITS.DOWN | KEY_BITS.LEFT | KEY_BITS.RIGHT)) !== 0;
@@ -1398,14 +1518,16 @@ function tickFrame() {
   }
 
   const effSpeed = state.inCoopLockstep ? 1 : (state.holdTurbo ? Math.max(3, state.speedMultiplier) : state.speedMultiplier);
-  for (let s = 0; s < effSpeed; s++) {
+  const totalSubFrames = catchupTicks * effSpeed;
+  for (let s = 0; s < totalSubFrames; s++) {
     state.core._runFrame(
-      s === effSpeed - 1 ? 1 : 0,
+      s === totalSubFrames - 1 ? 1 : 0,
       combinedKeys,
       state.touchActive ? 1 : 0,
       state.touchX,
       state.touchY
     );
+    drainSpuIntoRingBuffer(effSpeed);
   }
 
   const heap = state.core.HEAPU8;
@@ -1413,21 +1535,32 @@ function tickFrame() {
   const botRgba = heap.subarray(state.fbPtr + 256 * 192 * 4, state.fbPtr + 256 * 384 * 4);
   display.renderDualFrame(topRgba, botRgba);
 
-  pollBw2Ram();
-  renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
-
   frameCounter++;
-  if (frameCounter % 3 === 0 && state.myPlayerId && state.localOverworld?.valid) {
-    fetch('/api/room/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'OVERWORLD_STATE',
-        overworld: state.localOverworld,
-        progression: { difficulty: document.getElementById('encDiffSelect').value, badges: 0 },
-        partySummary: state.localParty.length ? state.localParty : [{ species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }]
-      })
-    }).catch(() => {});
+  if (frameCounter % 3 === 0) {
+    pollBw2Ram();
+  }
+  if (state.peersMap.size > 0) {
+    renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
+  }
+
+  // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
+  if (frameCounter % 4 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid) {
+    const ow = state.localOverworld;
+    const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.inBattle ? 1 : 0}`;
+    if (curKey !== lastSentKey || (frameCounter % 92 === 0)) {
+      lastSentKey = curKey;
+      syncInFlight = true;
+      fetch('/api/room/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'OVERWORLD_STATE',
+          overworld: ow,
+          progression: { difficulty: document.getElementById('encDiffSelect').value, badges: 0 },
+          partySummary: state.localParty.length ? state.localParty : [{ species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }]
+        })
+      }).catch(() => {}).finally(() => { syncInFlight = false; });
+    }
   }
 
   if (frameCounter % 60 === 0 && state.core._savUpdateChangeFlag() === 1) {

@@ -189,6 +189,7 @@ const FRAME_BANK = {
 };
 
 const spriteCache = new Map();
+const peerInterp = new Map(); // playerId -> { x, z, zoneId, animTick }
 
 function getCachedCanvas(styleName, dir, walkFrame) {
   const key = `${styleName}:${dir}:${walkFrame}`;
@@ -222,33 +223,58 @@ export function renderRemotePlayersOverlay(overlayCanvas, localOverworld, remote
   const ctx = overlayCanvas.getContext('2d');
   ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
-  if (!localOverworld || !localOverworld.valid || localOverworld.inBattle) return 0;
+  if (!localOverworld || !localOverworld.valid || localOverworld.inBattle || !remotePeers.length) return 0;
 
   const visible = [];
+  const offscreenSameMap = [];
+
   for (const peer of remotePeers) {
     const ow = peer.overworld;
     if (!ow || !ow.valid || ow.inBattle) continue;
     if (ow.zoneId !== localOverworld.zoneId) continue;
     if ((ow.y ?? 0) !== (localOverworld.y ?? 0)) continue;
 
-    const dx = (ow.worldX ?? ow.x) - (localOverworld.worldX ?? localOverworld.x);
-    const dz = (ow.worldZ ?? ow.z) - (localOverworld.worldZ ?? localOverworld.z);
-    if (Math.abs(dx) > 9.5 || Math.abs(dz) > 8.5) continue;
+    const targetX = ow.worldX ?? ow.x;
+    const targetZ = ow.worldZ ?? ow.z;
+    let st = peerInterp.get(peer.playerId);
+    if (!st || st.zoneId !== ow.zoneId || Math.hypot(targetX - st.x, targetZ - st.z) > 6) {
+      st = { x: targetX, z: targetZ, zoneId: ow.zoneId, animTick: 0 };
+      peerInterp.set(peer.playerId, st);
+    } else {
+      // Smooth 60Hz exponential interpolation so peers glide seamlessly even over Wi-Fi / VPN!
+      st.x += (targetX - st.x) * 0.34;
+      st.z += (targetZ - st.z) * 0.34;
+    }
 
-    visible.push({ peer, ow, dx, dz });
+    const stillSliding = Math.hypot(targetX - st.x, targetZ - st.z) > 0.04;
+    if (ow.moving || stillSliding) {
+      st.animTick = (st.animTick + 1) % 18;
+    } else {
+      st.animTick = 0;
+    }
+
+    const dx = st.x - (localOverworld.worldX ?? localOverworld.x);
+    const dz = st.z - (localOverworld.worldZ ?? localOverworld.z);
+    if (Math.abs(dx) > 8.5 || Math.abs(dz) > 7.5) {
+      offscreenSameMap.push({ peer, dx, dz });
+      continue;
+    }
+
+    const walkFrame = st.animTick === 0 ? 0 : ([0, 1, 0, 2][Math.floor(st.animTick / 4.5)] || 1);
+    visible.push({ peer, ow, dx, dz, walkFrame });
   }
 
   // Painter's sort by Z depth so north sprites sort behind south sprites naturally
   visible.sort((a, b) => a.dz - b.dz);
 
   ctx.imageSmoothingEnabled = false;
-  for (const { peer, ow, dx, dz } of visible) {
+  for (const { peer, ow, dx, dz, walkFrame } of visible) {
     const persp = 1.0 + dz * 0.016;
     const screenX = Math.round(128 + dx * 16 * persp);
     const screenY = Math.round(96 + dz * 13.5);
 
     const styleName = peer.slot === 1 ? 'rosa' : (peer.slot === 2 ? 'hugh' : 'nate');
-    const sprite = getCachedCanvas(styleName, ow.dir ?? 1, ow.moving ? (ow.walkFrame ?? 1) : 0);
+    const sprite = getCachedCanvas(styleName, ow.dir ?? 1, walkFrame);
 
     // Draw DS ground shadow ellipse
     ctx.fillStyle = 'rgba(10, 14, 24, 0.42)';
@@ -274,6 +300,22 @@ export function renderRemotePlayersOverlay(overlayCanvas, localOverworld, remote
     ctx.strokeRect(bx + 0.5, by + 0.5, tw + 5, 8);
     ctx.fillStyle = '#f8fafc';
     ctx.fillText(label, bx + 3, by + 7);
+  }
+
+  // Draw subtle edge radar indicator if a teammate is on the SAME map/route just outside camera view!
+  for (const { peer, dx, dz } of offscreenSameMap) {
+    const dist = Math.round(Math.hypot(dx, dz));
+    const ex = Math.max(24, Math.min(232, Math.round(128 + dx * 12)));
+    const ey = Math.max(14, Math.min(180, Math.round(96 + dz * 10)));
+    const tag = `${String(peer.name || 'P').slice(0, 6)} ${dist}m`;
+    ctx.font = 'bold 7px monospace';
+    const tw = Math.ceil(ctx.measureText(tag).width);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillRect(ex - tw / 2 - 3, ey - 5, tw + 6, 10);
+    ctx.strokeStyle = '#10b981';
+    ctx.strokeRect(ex - tw / 2 - 2.5, ey - 4.5, tw + 5, 9);
+    ctx.fillStyle = '#a7f3d0';
+    ctx.fillText(tag, ex - tw / 2, ey + 2);
   }
 
   return visible.length;

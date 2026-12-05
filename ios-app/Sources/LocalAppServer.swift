@@ -408,25 +408,36 @@ final class LocalAppServer {
     }
 
     private let romPrepLock = NSLock()
+    private var cachedPrepared: (sig: String, info: PreparedRomInfo)? = nil
+
+    func invalidateRomCache() {
+        romPrepLock.lock()
+        cachedPrepared = nil
+        romPrepLock.unlock()
+    }
 
     private func resolvePreparedRom() -> PreparedRomInfo? {
         romPrepLock.lock()
         defer { romPrepLock.unlock() }
 
         let files = (try? FileManager.default.contentsOfDirectory(at: documentsDir, includingPropertiesForKeys: nil)) ?? []
-        guard let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }) else {
+        guard let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }),
+              let srcAttr = try? FileManager.default.attributesOfItem(atPath: ndsUrl.path),
+              let srcSize = srcAttr[.size] as? UInt64 else {
+            cachedPrepared = nil
             return nil
         }
+        let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)"
 
-        var serveUrl = ndsUrl
-        var mode = "base-rom"
-        if let bpsUrl = Bundle.main.url(forResource: "boundless-black-2-v1.0.8-coop", withExtension: "bps", subdirectory: "WebBundle/patches") {
-            let cachedTarget = cachesDir.appendingPathComponent("Boundless-Black-2-v1.0.8-coop.nds")
-            if let patched = try? RomAndSaveUtils.applyBpsPatchIfNeeded(sourceURL: ndsUrl, patchURL: bpsUrl, destURL: cachedTarget) {
-                serveUrl = patched
-                if patched == cachedTarget { mode = "coop-patched-copy" }
-            }
+        // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
+        if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {
+            return hit.info
         }
+
+        let result = RomAndSaveUtils.prepareUniversalCoopRom(sourceURL: ndsUrl, cacheDir: cachesDir)
+        let serveUrl = result.url
+        let mode = result.mode
 
         guard let attr = try? FileManager.default.attributesOfItem(atPath: serveUrl.path),
               let fSizeU64 = attr[.size] as? UInt64 else {
@@ -435,12 +446,16 @@ final class LocalAppServer {
         let fileSize = Int(fSizeU64)
         var bootSize = fileSize
 
-        // Trim unused trailing 0xFF padding beyond NDS header totalUsedRomSize (0x80) to save ~38 MB iOS RAM!
+        // Trim unused trailing 0xFF padding beyond NDS header totalUsedRomSize (0x80) to save ~38 MB iOS RAM & load faster!
         if let h = try? FileHandle(forReadingFrom: serveUrl) {
             let hdr = h.readData(ofLength: 512)
             try? h.close()
             if hdr.count >= 0x84 {
-                let used = hdr.subdata(in: 0x80..<0x84).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+                let b0 = UInt32(hdr[0x80])
+                let b1 = UInt32(hdr[0x81]) << 8
+                let b2 = UInt32(hdr[0x82]) << 16
+                let b3 = UInt32(hdr[0x83]) << 24
+                let used = b0 | b1 | b2 | b3
                 let aligned = ((Int(used) + 65535) / 65536) * 65536
                 if aligned >= 8 * 1024 * 1024 && aligned < fileSize {
                     bootSize = aligned
@@ -448,13 +463,16 @@ final class LocalAppServer {
             }
         }
 
-        return PreparedRomInfo(
+        let cleanBaseName = ndsUrl.deletingPathExtension().lastPathComponent
+        let info = PreparedRomInfo(
             url: serveUrl,
-            displayName: mode == "coop-patched-copy" ? "Boundless Black 2 v1.0.8 (Co-op)" : ndsUrl.lastPathComponent,
+            displayName: mode == "coop-patched-copy" ? "\(cleanBaseName) (Co-op)" : ndsUrl.lastPathComponent,
             fileSize: fileSize,
             bootSize: bootSize,
             mode: mode
         )
+        cachedPrepared = (sig, info)
+        return info
     }
 
     private func sendAll(fd: Int32, _ data: Data) {

@@ -152,9 +152,10 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
                     try? FileManager.default.removeItem(at: dest)
                     try FileManager.default.copyItem(at: url, to: dest)
                     // Clear cached patched copy so fresh BPS check runs cleanly
-                    let cacheCopy = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                        .appendingPathComponent("Boundless-Black-2-v1.0.8-coop.nds")
-                    try? FileManager.default.removeItem(at: cacheCopy)
+                    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                    try? FileManager.default.removeItem(at: caches.appendingPathComponent("Boundless-Coop-Ready.nds"))
+                    try? FileManager.default.removeItem(at: caches.appendingPathComponent("Boundless-Coop-Ready.meta"))
+                    self.localServer.invalidateRomCache()
 
                     DispatchQueue.main.async {
                         let safeName = dest.lastPathComponent.replacingOccurrences(of: "'", with: "")

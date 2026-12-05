@@ -14,6 +14,7 @@ import {
 import { dsvToSav, savToDsv, detectSaveFormat, saveRawSha256 } from '../src/save/save-converter.mjs';
 import { AtomicBattleLedger } from '../src/save/atomic-battle-ledger.mjs';
 import { applyBpsPatch, sha256Hex } from '../src/rom/bps-patcher.mjs';
+import { applyDynamicBoundlessCoopPatchToFile } from '../src/rom/dynamic-coop-patcher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -137,11 +138,28 @@ export async function startDesktopAppInstance(opts = {}) {
       return;
     }
 
+    let cachedRomInfo = null;
     function resolveDesktopRom() {
-      const patchedCopy = path.join(ROOT_DIR, 'artifacts', 'Boundless Black 2 v1.0.8-coop.nds');
-      const baseRom = path.join(ROOT_DIR, 'Boundless Black 2 v1.0.8.nds');
-      const targetPath = fs.existsSync(patchedCopy) ? patchedCopy : baseRom;
-      if (!fs.existsSync(targetPath)) return null;
+      // Find any .nds in ROOT_DIR (supports v1.0.9, v1.0.8, etc., sorted newest/highest version first!)
+      const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
+      if (!rootFiles.length) return null;
+      const srcRom = path.join(ROOT_DIR, rootFiles[0]);
+      const st = fs.statSync(srcRom);
+      const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}`;
+      if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
+        return cachedRomInfo;
+      }
+
+      fs.mkdirSync(path.join(ROOT_DIR, 'artifacts'), { recursive: true });
+      const baseName = path.basename(rootFiles[0], path.extname(rootFiles[0]));
+      const cachedTarget = path.join(ROOT_DIR, 'artifacts', `${baseName}-coop-ready.nds`);
+      const metaFile = `${cachedTarget}.meta`;
+      if (!fs.existsSync(cachedTarget) || !fs.existsSync(metaFile) || fs.readFileSync(metaFile, 'utf8') !== sig) {
+        applyDynamicBoundlessCoopPatchToFile(srcRom, cachedTarget);
+        fs.writeFileSync(metaFile, sig);
+      }
+
+      const targetPath = fs.existsSync(cachedTarget) ? cachedTarget : srcRom;
       const fileSize = fs.statSync(targetPath).size;
       let bootSize = fileSize;
       const fd = fs.openSync(targetPath, 'r');
@@ -151,13 +169,16 @@ export async function startDesktopAppInstance(opts = {}) {
       const used = hdr.readUInt32LE(0x80);
       const aligned = Math.ceil(used / 65536) * 65536;
       if (aligned >= 8 * 1024 * 1024 && aligned < fileSize) bootSize = aligned;
-      return {
+
+      cachedRomInfo = {
+        sig,
         targetPath,
-        name: targetPath === patchedCopy ? 'Boundless Black 2 v1.0.8 (Co-op)' : 'Boundless Black 2 v1.0.8',
+        name: `${baseName} (Co-op)`,
         fileSize,
         bootSize,
-        mode: targetPath === patchedCopy ? 'coop-patched-copy' : 'base-rom'
+        mode: 'coop-patched-copy'
       };
+      return cachedRomInfo;
     }
 
     if (url.pathname === '/api/rom-meta' && req.method === 'GET') {
