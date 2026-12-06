@@ -39,8 +39,16 @@ jobs:
           xcodegen generate
 
       - name: Compile ARM64 iOS App & Package Unsigned IPA for AltServer
+        id: build_ipa
         run: |
           cd ios-app
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)
+          VERSIONED_IPA="BoundlessCoop-iOS-AltServer-v${APP_VERSION}.ipa"
+          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${APP_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "versioned_ipa=${VERSIONED_IPA}" >> "$GITHUB_OUTPUT"
+
           xcodebuild -project BoundlessCoop.xcodeproj \
             -scheme BoundlessCoop \
             -configuration Release \
@@ -52,26 +60,38 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES
-          rm -rf Payload BoundlessCoop-iOS-AltServer.ipa
+          rm -rf Payload BoundlessCoop-iOS-AltServer*.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/BoundlessCoop.app Payload/
           # Ensure loose AppIcon PNGs also exist alongside Assets.car for AltServer desktop parser
           cp -n Resources/AppIcon60x60@2x.png Payload/BoundlessCoop.app/ || true
           cp -n Resources/AppIcon60x60@3x.png Payload/BoundlessCoop.app/ || true
-          ditto -c -k --sequesterRsrc --keepParent Payload BoundlessCoop-iOS-AltServer.ipa
-          ls -lh BoundlessCoop-iOS-AltServer.ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload "${VERSIONED_IPA}"
+          cp "${VERSIONED_IPA}" BoundlessCoop-iOS-AltServer.ipa
+          ls -lh BoundlessCoop-iOS-AltServer*.ipa
 
-      - name: Upload BoundlessCoop-iOS-AltServer.ipa Artifact
+      - name: Upload Versioned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BoundlessCoop-iOS-AltServer-IPA
-          path: ios-app/BoundlessCoop-iOS-AltServer.ipa
+          name: BoundlessCoop-iOS-AltServer-v${{ steps.build_ipa.outputs.version }}
+          path: ios-app/${{ steps.build_ipa.outputs.versioned_ipa }}
 
-      - name: Publish Direct Download Release (latest-ipa)
+      - name: Publish Versioned GitHub Release (v${{ steps.build_ipa.outputs.version }})
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.build_ipa.outputs.version }}
+          name: "Boundless Black 2 Co-op iOS v${{ steps.build_ipa.outputs.version }} (Build ${{ steps.build_ipa.outputs.build }})"
+          files: ios-app/${{ steps.build_ipa.outputs.versioned_ipa }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Latest Release Alias (latest-ipa)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-ipa
-          name: "Boundless Black 2 Co-op iOS IPA (AltServer / SideStore)"
-          files: ios-app/BoundlessCoop-iOS-AltServer.ipa
+          name: "Boundless Black 2 Co-op iOS v${{ steps.build_ipa.outputs.version }} (Latest)"
+          files: |
+            ios-app/${{ steps.build_ipa.outputs.versioned_ipa }}
+            ios-app/BoundlessCoop-iOS-AltServer.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
