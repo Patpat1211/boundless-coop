@@ -62,6 +62,8 @@ const defaultPrefs = {
   haptics: true,
   autoRun: false,
   edgeSmooth: true,
+  cpuEngine: 'jit',
+  romMode: 'coop',
   portraitWidgets: {},   // widgetName -> { x, y, scale }
   landscapeWidgets: {}   // widgetName -> { x, y, scale }
 };
@@ -259,6 +261,25 @@ document.getElementById('chkEdgeSmooth').addEventListener('change', (e) => {
   savePrefs();
   applyAppearanceAndLayout();
 });
+
+const cpuEngineSelect = document.getElementById('cpuEngineSelect');
+const romModeSelect = document.getElementById('romModeSelect');
+if (cpuEngineSelect) {
+  cpuEngineSelect.value = prefs.cpuEngine || 'jit';
+  cpuEngineSelect.addEventListener('change', (e) => {
+    prefs.cpuEngine = e.target.value;
+    savePrefs();
+    state.core?._emuSetOpt?.(1, prefs.cpuEngine === 'interp' ? 0 : 1);
+  });
+}
+if (romModeSelect) {
+  romModeSelect.value = prefs.romMode || 'coop';
+  romModeSelect.addEventListener('change', (e) => {
+    prefs.romMode = e.target.value;
+    savePrefs();
+    if (state.romLoaded) bootPreparedServerRom();
+  });
+}
 
 // ================= INTERACTIVE DRAG-AND-DROP BUTTON LAYOUT EDITOR =================
 const layoutEditorBar = document.getElementById('layoutEditorBar');
@@ -774,6 +795,7 @@ async function ensureCore() {
   const core = await createDesmume({ locateFile: (p) => `/core/${p}` });
   configureCoreAudio(core);
   core._setEdgeSmoothing?.(prefs.edgeSmooth ? 1 : 0);
+  core._emuSetOpt?.(1, prefs.cpuEngine === 'interp' ? 0 : 1);
   state.core = core;
   return core;
 }
@@ -961,7 +983,8 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
     ensureAudioRunning();
     if (!importedSave && !await finishGameSave()) throw new Error('Chưa ghi xong save hiện tại.');
     setBootProgressText('Đang kiểm tra tệp ROM & bản vá Co-op...');
-    const metaRes = await fetch('/api/rom-meta');
+    const rawQ = prefs.romMode === 'raw' ? '?raw=1' : '';
+    const metaRes = await fetch(`/api/rom-meta${rawQ}`);
     if (!metaRes.ok) {
       state.loadingBusy = false;
       if (isNativeIOS) {
@@ -980,11 +1003,12 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
 
     const romPtr = core._prepareRomBuffer(bootSize) >>> 0;
     const CHUNK = 64 * 1024 * 1024; // 64MB fast loopback chunks (~0.45s total!)
+    const rawAmp = prefs.romMode === 'raw' ? '&raw=1' : '';
     for (let offset = 0; offset < bootSize; offset += CHUNK) {
       const len = Math.min(CHUNK, bootSize - offset);
       const pct = Math.min(99, Math.round((offset / bootSize) * 100));
       setBootProgressText(`Đang mở ${meta.name}: ${pct}%...`);
-      const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}`);
+      const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}${rawAmp}`);
       if (!chRes.ok) throw new Error(`Lỗi đọc khối ROM tại ${offset}`);
       const ab = await chRes.arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + offset);

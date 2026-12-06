@@ -152,7 +152,8 @@ final class LocalAppServer {
         }
 
         if path == "/api/rom-meta" && req.method == "GET" {
-            guard let prepared = resolvePreparedRom() else {
+            let useRaw = (query["raw"] == "1")
+            guard let prepared = resolvePreparedRom(useRaw: useRaw) else {
                 sendJsonResponse(fd: fd, status: 404, obj: ["ok": false, "error": "NO_LOCAL_ROM"])
                 return
             }
@@ -167,7 +168,8 @@ final class LocalAppServer {
         }
 
         if path == "/api/rom-chunk" && req.method == "GET" {
-            guard let prepared = resolvePreparedRom(),
+            let useRaw = (query["raw"] == "1")
+            guard let prepared = resolvePreparedRom(useRaw: useRaw),
                   let handle = try? FileHandle(forReadingFrom: prepared.url) else {
                 sendRawResponse(fd: fd, status: "404 Not Found", mime: "text/plain", body: Data())
                 return
@@ -416,7 +418,7 @@ final class LocalAppServer {
         romPrepLock.unlock()
     }
 
-    private func resolvePreparedRom() -> PreparedRomInfo? {
+    private func resolvePreparedRom(useRaw: Bool = false) -> PreparedRomInfo? {
         romPrepLock.lock()
         defer { romPrepLock.unlock() }
 
@@ -427,8 +429,20 @@ final class LocalAppServer {
             cachedPrepared = nil
             return nil
         }
+
+        if useRaw {
+            let fSize = Int(srcSize)
+            return PreparedRomInfo(
+                url: ndsUrl,
+                displayName: "\(ndsUrl.deletingPathExtension().lastPathComponent) (ROM gốc)",
+                fileSize: fSize,
+                bootSize: fSize,
+                mode: "base-rom"
+            )
+        }
+
         let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)"
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|v221"
 
         // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
         if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {
@@ -443,58 +457,9 @@ final class LocalAppServer {
               let fSizeU64 = attr[.size] as? UInt64 else {
             return nil
         }
+        // Always serve FULL untrimmed ROM size (exact power-of-2 512 MiB) so DeSmuME Slot-1/DSi never truncates!
         let fileSize = Int(fSizeU64)
-        var bootSize = fileSize
-
-        // Scan backwards from EOF in 64 KiB blocks so we NEVER slice off custom Boundless engine tables
-        // (such as 0x1DB03000..0x1DB6C0F7) that live past hdr[0x80]!
-        if let h = try? FileHandle(forReadingFrom: serveUrl) {
-            let hdr = h.readData(ofLength: 512)
-            var minKeep = 8 * 1024 * 1024
-            if hdr.count >= 0x84 {
-                let b0 = UInt32(hdr[0x80])
-                let b1 = UInt32(hdr[0x81]) << 8
-                let b2 = UInt32(hdr[0x82]) << 16
-                let b3 = UInt32(hdr[0x83]) << 24
-                let used = Int(b0 | b1 | b2 | b3)
-                if used > minKeep && used <= fileSize {
-                    minKeep = used
-                }
-            }
-            var lastNonFFEnd = minKeep
-            var pos = fileSize
-            let step = 65536
-            while pos > minKeep {
-                let readStart = max(minKeep, pos - step)
-                let len = pos - readStart
-                try? h.seek(toOffset: UInt64(readStart))
-                let chunk = h.readData(ofLength: len)
-                var hit = -1
-                if !chunk.isEmpty {
-                    chunk.withUnsafeBytes { raw in
-                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                        var idx = raw.count - 1
-                        while idx >= 0 {
-                            if ptr[idx] != 0xFF {
-                                hit = idx
-                                break
-                            }
-                            idx -= 1
-                        }
-                    }
-                }
-                if hit >= 0 {
-                    lastNonFFEnd = readStart + hit + 1
-                    break
-                }
-                pos = readStart
-            }
-            try? h.close()
-            let aligned = min(fileSize, ((lastNonFFEnd + 0x100000 + 65535) / 65536) * 65536)
-            if aligned >= 8 * 1024 * 1024 && aligned <= fileSize {
-                bootSize = aligned
-            }
-        }
+        let bootSize = fileSize
 
         let cleanBaseName = ndsUrl.deletingPathExtension().lastPathComponent
         let info = PreparedRomInfo(

@@ -137,7 +137,7 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
   const usedRomSize = rom.hdr.readUInt32LE(0x80);
   rom.close();
 
-  // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge) -> 6 Normal Pokemon + Double Synergy AI
+  // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge) -> 6 Normal Pokemon (TRUE Boundless internal species IDs)
   for (const [cid, heldAce] of [[156, 0], [764, 155]]) {
     if (cid >= trdata.length) continue;
     trdata[cid][0] = 3;
@@ -145,16 +145,16 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
     trdata[cid][3] = 6;
     trdata[cid].writeUInt32LE((trdata[cid].readUInt32LE(12) | 0x87) >>> 0, 12);
     trpoke[cid] = Buffer.concat([
-      packFormat3Mon({ iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43] }),
-      packFormat3Mon({ iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111] }),
-      packFormat3Mon({ iv: 60, level: 12, species: 831, moves: [33, 45, 102, 526] }),
-      packFormat3Mon({ iv: 65, level: 13, species: 190, moves: [252, 526, 10, 28] }),
-      packFormat3Mon({ iv: 65, level: 13, species: 759, moves: [33, 43, 526, 183] }),
-      packFormat3Mon({ iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270] })
+      packFormat3Mon({ iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43] }),  // Patrat
+      packFormat3Mon({ iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111] }),  // Buneary
+      packFormat3Mon({ iv: 60, level: 12, species: 771, moves: [33, 45, 102, 526] }), // Wooloo (Boundless #771)
+      packFormat3Mon({ iv: 65, level: 13, species: 190, moves: [252, 526, 10, 28] }), // Aipom
+      packFormat3Mon({ iv: 65, level: 13, species: 807, moves: [33, 43, 526, 183] }), // Stufful (Boundless #807)
+      packFormat3Mon({ iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270] }) // Lillipup
     ]);
   }
 
-  // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge) -> 6 Poison Pokemon + Double Synergy AI
+  // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge) -> 6 Poison Pokemon (TRUE Boundless internal species IDs)
   for (const [rid, aceBerry] of [[157, 155], [765, 158]]) {
     if (rid >= trdata.length) continue;
     trdata[rid][0] = 3;
@@ -162,12 +162,12 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
     trdata[rid][3] = 6;
     trdata[rid].writeUInt32LE((trdata[rid].readUInt32LE(12) | 0x87) >>> 0, 12);
     trpoke[rid] = Buffer.concat([
-      packFormat3Mon({ iv: 100, level: 18, species: 969, moves: [474, 88, 390, 446] }),
-      packFormat3Mon({ iv: 100, level: 18, species: 109, moves: [499, 139, 261, 114] }),
-      packFormat3Mon({ iv: 100, level: 18, species: 848, moves: [609, 51, 313, 270] }),
-      packFormat3Mon({ iv: 100, level: 19, species: 215, form: 1, moves: [252, 398, 249, 98] }),
-      packFormat3Mon({ iv: 100, level: 19, species: 757, moves: [52, 474, 92, 269] }),
-      packFormat3Mon({ iv: 110, level: 20, species: 544, item: aceBerry, moves: [474, 228, 334, 537] })
+      packFormat3Mon({ iv: 100, level: 18, species: 851, moves: [474, 88, 390, 446] }), // Glimmet (Boundless #851)
+      packFormat3Mon({ iv: 100, level: 18, species: 109, moves: [499, 139, 261, 114] }), // Koffing
+      packFormat3Mon({ iv: 100, level: 18, species: 829, moves: [609, 51, 313, 270] }), // Toxel (Boundless #829)
+      packFormat3Mon({ iv: 100, level: 19, species: 215, form: 1, moves: [252, 398, 249, 98] }), // Hisuian Sneasel
+      packFormat3Mon({ iv: 100, level: 19, species: 819, moves: [52, 474, 92, 269] }), // Salandit (Boundless #819)
+      packFormat3Mon({ iv: 110, level: 20, species: 544, item: aceBerry, moves: [474, 228, 334, 537] }) // Whirlipede
     ]);
   }
 
@@ -227,20 +227,36 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
     pos = readStart;
   }
 
-  // Place relocated NARCs 1 MiB past the true last non-0xFF byte (64 KiB aligned)
+  const fatSize = rom.hdr.readUInt32LE(0x4C);
+  const fatBuf = Buffer.alloc(fatSize);
+  fs.readSync(outFd, fatBuf, 0, fatSize, fatOff);
+  const fatCount = Math.floor(fatSize / 8);
+
+  // Place relocated NARCs 1 MiB past true last non-0xFF ONLY if they don't fit in-place!
   let appendCursor = Math.ceil((Math.max(usedRomSize, lastNonFFEnd) + 0x100000) / 65536) * 65536;
+  let didRelocate = false;
+
+  function maxInPlaceCap(fid, oldStart, oldEnd) {
+    let nextStart = fileSize;
+    for (let i = 0; i < fatCount; i++) {
+      if (i === fid) continue;
+      const s = fatBuf.readUInt32LE(i * 8);
+      if (s >= oldEnd && s < nextStart) nextStart = s;
+    }
+    return Math.max(oldEnd - oldStart, nextStart - oldStart);
+  }
 
   function writeOrRelocate(fid, dataBuf) {
     const fatEntry = Buffer.alloc(8);
     fs.readSync(outFd, fatEntry, 0, 8, fatOff + fid * 8);
     const oldStart = fatEntry.readUInt32LE(0);
     const oldEnd = fatEntry.readUInt32LE(4);
-    const oldCap = oldEnd - oldStart;
+    const inPlaceCap = maxInPlaceCap(fid, oldStart, oldEnd);
 
-    if (dataBuf.length <= oldCap) {
+    if (dataBuf.length <= inPlaceCap) {
       fs.writeSync(outFd, dataBuf, 0, dataBuf.length, oldStart);
-      if (dataBuf.length < oldCap) {
-        const padBuf = Buffer.alloc(oldCap - dataBuf.length, 0xFF);
+      if (dataBuf.length < oldEnd - oldStart) {
+        const padBuf = Buffer.alloc((oldEnd - oldStart) - dataBuf.length, 0xFF);
         fs.writeSync(outFd, padBuf, 0, padBuf.length, oldStart + dataBuf.length);
       }
       fatEntry.writeUInt32LE(oldStart + dataBuf.length, 4);
@@ -249,7 +265,6 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
       const newStart = appendCursor;
       const newEnd = newStart + dataBuf.length;
       if (newEnd > fileSize) {
-        // Extend file cleanly if source was a trimmed ROM!
         const extraPad = Math.ceil(newEnd / 65536) * 65536 - newEnd;
         fs.writeSync(outFd, dataBuf, 0, dataBuf.length, newStart);
         if (extraPad > 0) fs.writeSync(outFd, Buffer.alloc(extraPad, 0xFF), 0, extraPad, newEnd);
@@ -260,19 +275,22 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
       fatEntry.writeUInt32LE(newEnd, 4);
       fs.writeSync(outFd, fatEntry, 0, 8, fatOff + fid * 8);
       appendCursor = Math.ceil(newEnd / 512) * 512;
+      didRelocate = true;
     }
   }
 
   writeOrRelocate(trdataFid, newTrdataNarc);
   writeOrRelocate(trpokeFid, newTrpokeNarc);
 
-  const hdrBuf = Buffer.alloc(512);
-  fs.readSync(outFd, hdrBuf, 0, 512, 0);
-  if (appendCursor > hdrBuf.readUInt32LE(0x80)) {
-    hdrBuf.writeUInt32LE(appendCursor, 0x80);
+  if (didRelocate) {
+    const hdrBuf = Buffer.alloc(512);
+    fs.readSync(outFd, hdrBuf, 0, 512, 0);
+    if (appendCursor > hdrBuf.readUInt32LE(0x80)) {
+      hdrBuf.writeUInt32LE(appendCursor, 0x80);
+    }
+    hdrBuf.writeUInt16LE(ndsHeaderCrc16(hdrBuf), 0x15E);
+    fs.writeSync(outFd, hdrBuf, 0, 512, 0);
   }
-  hdrBuf.writeUInt16LE(ndsHeaderCrc16(hdrBuf), 0x15E);
-  fs.writeSync(outFd, hdrBuf, 0, 512, 0);
   fs.closeSync(outFd);
 
   if (fs.existsSync(destRomPath)) fs.unlinkSync(destRomPath);

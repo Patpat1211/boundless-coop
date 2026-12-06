@@ -214,7 +214,7 @@ enum RomAndSaveUtils {
         let attr = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)) ?? [:]
         let srcSize = (attr[.size] as? UInt64) ?? 0
         let srcMtime = Int(((attr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|v220"
+        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|v221"
 
         let destURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.meta")
@@ -309,35 +309,35 @@ enum RomAndSaveUtils {
         }
         try? inHandle.close()
 
-        // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge)
+        // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge) using TRUE Boundless Black 2 internal species IDs
         for (cid, heldAce) in [(156, UInt16(0)), (764, UInt16(155))] where cid < trdata.count && trdata[cid].count >= 16 {
             trdata[cid][0] = 3
             trdata[cid][2] = 1
             trdata[cid][3] = 6
             writeU32LE(&trdata[cid], 12, readU32LE(trdata[cid], 12) | 0x87)
             var p = Data()
-            p.append(packFormat3Mon(iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43]))
-            p.append(packFormat3Mon(iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111]))
-            p.append(packFormat3Mon(iv: 60, level: 12, species: 831, moves: [33, 45, 102, 526]))
-            p.append(packFormat3Mon(iv: 65, level: 13, species: 190, moves: [252, 526, 10, 28]))
-            p.append(packFormat3Mon(iv: 65, level: 13, species: 759, moves: [33, 43, 526, 183]))
-            p.append(packFormat3Mon(iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270]))
+            p.append(packFormat3Mon(iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43]))        // Patrat
+            p.append(packFormat3Mon(iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111]))        // Buneary
+            p.append(packFormat3Mon(iv: 60, level: 12, species: 771, moves: [33, 45, 102, 526]))       // Wooloo (Boundless #771)
+            p.append(packFormat3Mon(iv: 65, level: 13, species: 190, moves: [252, 526, 10, 28]))       // Aipom
+            p.append(packFormat3Mon(iv: 65, level: 13, species: 807, moves: [33, 43, 526, 183]))       // Stufful (Boundless #807)
+            p.append(packFormat3Mon(iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270])) // Lillipup
             trpoke[cid] = p
         }
 
-        // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge)
+        // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge) using TRUE Boundless Black 2 internal species IDs
         for (rid, aceBerry) in [(157, UInt16(155)), (765, UInt16(158))] where rid < trdata.count && trdata[rid].count >= 16 {
             trdata[rid][0] = 3
             trdata[rid][2] = 1
             trdata[rid][3] = 6
             writeU32LE(&trdata[rid], 12, readU32LE(trdata[rid], 12) | 0x87)
             var p = Data()
-            p.append(packFormat3Mon(iv: 100, level: 18, species: 969, moves: [474, 88, 390, 446]))
-            p.append(packFormat3Mon(iv: 100, level: 18, species: 109, moves: [499, 139, 261, 114]))
-            p.append(packFormat3Mon(iv: 100, level: 18, species: 848, moves: [609, 51, 313, 270]))
-            p.append(packFormat3Mon(iv: 100, level: 19, species: 215, form: 1, moves: [252, 398, 249, 98]))
-            p.append(packFormat3Mon(iv: 100, level: 19, species: 757, moves: [52, 474, 92, 269]))
-            p.append(packFormat3Mon(iv: 110, level: 20, species: 544, item: aceBerry, moves: [474, 228, 334, 537]))
+            p.append(packFormat3Mon(iv: 100, level: 18, species: 851, moves: [474, 88, 390, 446]))     // Glimmet (Boundless #851)
+            p.append(packFormat3Mon(iv: 100, level: 18, species: 109, moves: [499, 139, 261, 114]))    // Koffing
+            p.append(packFormat3Mon(iv: 100, level: 18, species: 829, moves: [609, 51, 313, 270]))     // Toxel (Boundless #829)
+            p.append(packFormat3Mon(iv: 100, level: 19, species: 215, form: 1, moves: [252, 398, 249, 98])) // Hisuian Sneasel
+            p.append(packFormat3Mon(iv: 100, level: 19, species: 819, moves: [52, 474, 92, 269]))      // Salandit (Boundless #819)
+            p.append(packFormat3Mon(iv: 110, level: 20, species: 544, item: aceBerry, moves: [474, 228, 334, 537])) // Whirlipede
             trpoke[rid] = p
         }
 
@@ -403,15 +403,29 @@ enum RomAndSaveUtils {
                 scanPos = readStart
             }
 
-            // Place relocated NARCs 1 MiB past the true last non-0xFF byte (64 KiB aligned)
+            // Place relocated NARCs 1 MiB past the true last non-0xFF byte ONLY if they don't fit in-place!
             var appendCursor = ((max(usedRomSize, lastNonFFEnd) + 0x100000 + 65535) / 65536) * 65536
+            var didRelocate = false
+            let fatEntryCount = fat.count / 8
+
+            func maxInPlaceCapacity(forFid fid: Int, oldStart: Int, oldEnd: Int) -> Int {
+                var nextStart = totalFileBytes
+                for i in 0..<fatEntryCount where i != fid {
+                    let s = Int(readU32LE(fat, i * 8))
+                    if s >= oldEnd && s < nextStart {
+                        nextStart = s
+                    }
+                }
+                return max(oldEnd - oldStart, nextStart - oldStart)
+            }
 
             func writeOrRelocate(_ fid: Int, _ newBuf: Data) throws {
                 let oldStart = Int(readU32LE(fat, fid * 8))
                 let oldEnd = Int(readU32LE(fat, fid * 8 + 4))
-                let oldCap = oldEnd - oldStart
+                let inPlaceCap = maxInPlaceCapacity(forFid: fid, oldStart: oldStart, oldEnd: oldEnd)
                 var fatEntry = Data(count: 8)
-                if newBuf.count <= oldCap {
+                if newBuf.count <= inPlaceCap {
+                    // Fits cleanly IN-PLACE (zero relocation, zero NDS header mutation!)
                     try outH.seek(toOffset: UInt64(oldStart))
                     outH.write(newBuf)
                     writeU32LE(&fatEntry, 0, UInt32(oldStart))
@@ -424,6 +438,7 @@ enum RomAndSaveUtils {
                     writeU32LE(&fatEntry, 0, UInt32(newStart))
                     writeU32LE(&fatEntry, 4, UInt32(newEnd))
                     appendCursor = ((newEnd + 511) / 512) * 512
+                    didRelocate = true
                 }
                 try outH.seek(toOffset: fatOff + UInt64(fid * 8))
                 outH.write(fatEntry)
@@ -432,14 +447,17 @@ enum RomAndSaveUtils {
             try writeOrRelocate(trdataFid, newTrdata)
             try writeOrRelocate(trpokeFid, newTrpoke)
 
-            try outH.seek(toOffset: 0)
-            var newHdr = outH.readData(ofLength: 0x200)
-            if appendCursor > Int(readU32LE(newHdr, 0x80)) {
-                writeU32LE(&newHdr, 0x80, UInt32(appendCursor))
+            // Only touch NDS header if a file actually had to be relocated past usedRomSize!
+            if didRelocate {
+                try outH.seek(toOffset: 0)
+                var newHdr = outH.readData(ofLength: 0x200)
+                if appendCursor > Int(readU32LE(newHdr, 0x80)) {
+                    writeU32LE(&newHdr, 0x80, UInt32(appendCursor))
+                }
+                writeU16LE(&newHdr, 0x15E, ndsHeaderCrc16(newHdr))
+                try outH.seek(toOffset: 0)
+                outH.write(newHdr)
             }
-            writeU16LE(&newHdr, 0x15E, ndsHeaderCrc16(newHdr))
-            try outH.seek(toOffset: 0)
-            outH.write(newHdr)
             try outH.synchronize()
             try outH.close()
 

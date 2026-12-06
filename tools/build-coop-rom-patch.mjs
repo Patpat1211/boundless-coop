@@ -145,9 +145,9 @@ export function buildCoopRomAndPatch(
     trpoke[cid] = Buffer.concat([
       packFormat3Mon({ iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43] }),      // Patrat [Normal]
       packFormat3Mon({ iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111] }),      // Buneary [Normal]
-      packFormat3Mon({ iv: 60, level: 12, species: 831, moves: [33, 45, 102, 526] }),     // Wooloo [Normal]
+      packFormat3Mon({ iv: 60, level: 12, species: 771, moves: [33, 45, 102, 526] }),     // Wooloo (Boundless #771)
       packFormat3Mon({ iv: 65, level: 13, species: 190, moves: [252 /* Fake Out */, 526, 10, 28] }), // Aipom [Normal]
-      packFormat3Mon({ iv: 65, level: 13, species: 759, moves: [33, 43, 526, 183] }),     // Stufful [Normal/Fighting]
+      packFormat3Mon({ iv: 65, level: 13, species: 807, moves: [33, 43, 526, 183] }),     // Stufful (Boundless #807)
       packFormat3Mon({ iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270] })  // Lillipup [Normal]
     ]);
     upgradedGymLeaders++;
@@ -161,11 +161,11 @@ export function buildCoopRomAndPatch(
     trdata[rid][3] = 6; // 6 Pokemon!
     trdata[rid].writeUInt32LE(trdata[rid].readUInt32LE(12) | 0x87, 12);
     trpoke[rid] = Buffer.concat([
-      packFormat3Mon({ iv: 100, level: 18, species: 969 /* Glimmet */, moves: [474 /* Venoshock */, 88, 390 /* Toxic Spikes */, 446] }),
+      packFormat3Mon({ iv: 100, level: 18, species: 851 /* Glimmet (Boundless #851) */, moves: [474 /* Venoshock */, 88, 390 /* Toxic Spikes */, 446] }),
       packFormat3Mon({ iv: 100, level: 18, species: 109 /* Koffing */, moves: [499 /* Clear Smog */, 139, 261, 114] }),
-      packFormat3Mon({ iv: 100, level: 18, species: 848 /* Toxel */, moves: [609 /* Nuzzle */, 51, 313, 270] }),
+      packFormat3Mon({ iv: 100, level: 18, species: 829 /* Toxel (Boundless #829) */, moves: [609 /* Nuzzle */, 51, 313, 270] }),
       packFormat3Mon({ iv: 100, level: 19, species: 215 /* Hisuian Sneasel */, form: 1, moves: [252 /* Fake Out */, 398, 249, 98] }),
-      packFormat3Mon({ iv: 100, level: 19, species: 757 /* Salandit */, moves: [52, 474, 92 /* Toxic */, 269 /* Taunt */] }),
+      packFormat3Mon({ iv: 100, level: 19, species: 819 /* Salandit (Boundless #819) */, moves: [52, 474, 92 /* Toxic */, 269 /* Taunt */] }),
       packFormat3Mon({ iv: 110, level: 20, species: 544 /* Whirlipede */, item: aceBerry, moves: [474, 228, 334, 537] })
     ]);
     upgradedGymLeaders++;
@@ -208,13 +208,27 @@ export function buildCoopRomAndPatch(
   }
   let appendCursor = Math.ceil((Math.max(usedRomSize, lastNonFFEnd) + 0x100000) / 65536) * 65536;
 
+  const fatSize = dstBuf.readUInt32LE(0x4C);
+  const fatCount = Math.floor(fatSize / 8);
+  let didRelocate = false;
+
+  function maxInPlaceCap(fid, oldStart, oldEnd) {
+    let nextStart = dstBuf.length;
+    for (let i = 0; i < fatCount; i++) {
+      if (i === fid) continue;
+      const s = dstBuf.readUInt32LE(fatOff + i * 8);
+      if (s >= oldEnd && s < nextStart) nextStart = s;
+    }
+    return Math.max(oldEnd - oldStart, nextStart - oldStart);
+  }
+
   function writeOrRelocateRomFile(fid, newFileBuf) {
     const oldStart = dstBuf.readUInt32LE(fatOff + fid * 8);
     const oldEnd = dstBuf.readUInt32LE(fatOff + fid * 8 + 4);
-    const oldCap = oldEnd - oldStart;
-    if (newFileBuf.length <= oldCap) {
+    const inPlaceCap = maxInPlaceCap(fid, oldStart, oldEnd);
+    if (newFileBuf.length <= inPlaceCap) {
       newFileBuf.copy(dstBuf, oldStart);
-      if (newFileBuf.length < oldCap) {
+      if (newFileBuf.length < oldEnd - oldStart) {
         dstBuf.fill(0xFF, oldStart + newFileBuf.length, oldEnd);
       }
       dstBuf.writeUInt32LE(oldStart + newFileBuf.length, fatOff + fid * 8 + 4);
@@ -226,17 +240,20 @@ export function buildCoopRomAndPatch(
       dstBuf.writeUInt32LE(newStart, fatOff + fid * 8);
       dstBuf.writeUInt32LE(newEnd, fatOff + fid * 8 + 4);
       appendCursor = Math.ceil(newEnd / 512) * 512;
+      didRelocate = true;
     }
   }
 
   writeOrRelocateRomFile(trdataFid, newTrdataNarc);
   writeOrRelocateRomFile(trpokeFid, newTrpokeNarc);
 
-  // Update totalUsedRomSize (0x80) and NDS Header CRC-16 (0x15E)
-  if (appendCursor > dstBuf.readUInt32LE(0x80)) {
-    dstBuf.writeUInt32LE(appendCursor, 0x80);
+  // Only update NDS header if relocation was actually needed!
+  if (didRelocate) {
+    if (appendCursor > dstBuf.readUInt32LE(0x80)) {
+      dstBuf.writeUInt32LE(appendCursor, 0x80);
+    }
+    dstBuf.writeUInt16LE(ndsHeaderCrc16(dstBuf), 0x15E);
   }
-  dstBuf.writeUInt16LE(ndsHeaderCrc16(dstBuf), 0x15E);
 
   fs.mkdirSync(path.dirname(outPatchPath), { recursive: true });
   fs.mkdirSync(path.dirname(outPatchedRomCopyPath), { recursive: true });
