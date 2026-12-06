@@ -347,15 +347,24 @@ final class LocalAppServer {
     func broadcastSse(event: String, data: [String: Any]) {
         // Suppress noisy LAN discovery beacons during active Co-op battle snapshot/lockstep traffic
         if event == "lan_rooms" && coordinator.inActiveBattle { return }
+        sseLock.lock()
+        let targets = Array(sseFds)
+        sseLock.unlock()
+        guard !targets.isEmpty else { return }
         guard let json = try? JSONSerialization.data(withJSONObject: data),
               let str = String(data: json, encoding: .utf8) else { return }
         let msg = Data("event: \(event)\ndata: \(str)\n\n".utf8)
-        sseLock.lock()
-        let targets = Array(sseFds)
+        var deadFds: [Int32] = []
         for fd in targets {
-            sendAll(fd: fd, msg)
+            if !sendAllChecked(fd: fd, msg) {
+                deadFds.append(fd)
+            }
         }
-        sseLock.unlock()
+        if !deadFds.isEmpty {
+            sseLock.lock()
+            for dfd in deadFds { sseFds.remove(dfd) }
+            sseLock.unlock()
+        }
     }
 
     // MARK: - Minimal HTTP Parser & Writers
@@ -521,6 +530,11 @@ final class LocalAppServer {
     }
 
     private func sendAll(fd: Int32, _ data: Data) {
+        _ = sendAllChecked(fd: fd, data)
+    }
+
+    private func sendAllChecked(fd: Int32, _ data: Data) -> Bool {
+        var ok = true
         data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             var sent = 0
@@ -532,10 +546,12 @@ final class LocalAppServer {
                     usleep(1000)
                     continue
                 } else {
+                    ok = false
                     break
                 }
             }
         }
+        return ok
     }
 }
 

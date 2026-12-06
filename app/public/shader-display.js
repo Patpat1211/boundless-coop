@@ -23,32 +23,26 @@ uniform vec2 uTexSize;
 uniform int uMode; // 0 = off, 1 = crisp, 2 = glow
 out vec4 fragColor;
 
-vec4 sampleCrisp(vec2 uv) {
-  vec2 texel = uv * uTexSize;
-  vec2 idx = floor(texel) + 0.5;
-  vec2 f = texel - idx;
-  vec2 fw = max(fwidth(texel), vec2(0.001));
-  vec2 sharpF = clamp(f / fw, -0.5, 0.5);
-  return texture(uTex, (idx + sharpF) / uTexSize);
-}
-
 void main() {
+  // Backing store is already exact 1:1 256x192 DS resolution, so direct NEAREST sampling is pixel-perfect
+  // and avoids expensive GPU 2x2 quad fwidth() derivatives on 5.9M fragments/sec!
+  vec4 base = texture(uTex, vUv);
   if (uMode == 0) {
-    fragColor = texture(uTex, vUv);
+    fragColor = base;
     return;
   }
-  vec4 base = sampleCrisp(vUv);
   if (uMode == 1) {
     vec3 col = clamp((base.rgb - 0.5) * 1.04 + 0.5, 0.0, 1.0);
     fragColor = vec4(col, 1.0);
     return;
   }
   vec2 stepUv = 1.25 / uTexSize;
-  vec3 c1 = texture(uTex, vUv + vec2(stepUv.x, 0.0)).rgb;
-  vec3 c2 = texture(uTex, vUv - vec2(stepUv.x, 0.0)).rgb;
-  vec3 c3 = texture(uTex, vUv + vec2(0.0, stepUv.y)).rgb;
-  vec3 c4 = texture(uTex, vUv - vec2(0.0, stepUv.y)).rgb;
-  vec3 avg = (c1 + c2 + c3 + c4) * 0.25;
+  vec3 avg = (
+    texture(uTex, vUv + vec2(stepUv.x, 0.0)).rgb +
+    texture(uTex, vUv - vec2(stepUv.x, 0.0)).rgb +
+    texture(uTex, vUv + vec2(0.0, stepUv.y)).rgb +
+    texture(uTex, vUv - vec2(0.0, stepUv.y)).rgb
+  ) * 0.25;
   float lum = dot(avg, vec3(0.299, 0.587, 0.114));
   vec3 glow = max(avg - 0.55, 0.0) * 0.32 * smoothstep(0.45, 0.95, lum);
   fragColor = vec4(clamp(base.rgb + glow, 0.0, 1.0), 1.0);
@@ -76,7 +70,7 @@ export class DualScreenRenderer {
   _syncMode(b) {
     if (!b || b.kind !== 'webgl2') return;
     const { gl } = b;
-    const filter = this.modeInt === 0 ? gl.NEAREST : gl.LINEAR;
+    const filter = this.modeInt === 2 ? gl.LINEAR : gl.NEAREST;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.uniform1i(b.uMode, this.modeInt);
@@ -119,8 +113,8 @@ export class DualScreenRenderer {
         const tex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);

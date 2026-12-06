@@ -717,5 +717,5 @@ export function renderRemotePlayersOverlay(overlayCanvas, localOverworld, remote
     ctx.fillText(tag, ex - tw / 2, ey + 2);
   }
 
-  return drawList.length;
+  return drawList.length + offscreenSameMap.length;
 }

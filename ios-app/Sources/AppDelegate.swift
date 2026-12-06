@@ -43,6 +43,7 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     private let lightGen = UIImpactFeedbackGenerator(style: .light)
     private let mediumGen = UIImpactFeedbackGenerator(style: .medium)
     private let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
+    private let sendQueue = DispatchQueue(label: "com.boundless.coop.roomSend", qos: .userInitiated)
     weak var controller: CoopViewController?
 
     override init() {
@@ -52,6 +53,15 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "roomSend" {
+            // Direct zero-socket in-memory Co-op send (eliminates 10-15 HTTP/TCP handshakes + TIME_WAIT sockets/sec!)
+            if let dict = message.body as? [String: Any], let coord = controller?.coordinatorRef {
+                sendQueue.async {
+                    _ = coord.clientSend(dict)
+                }
+            }
+            return
+        }
         if message.name == "haptic" {
             let kind = (message.body as? String) ?? "light"
             switch kind {
@@ -128,6 +138,7 @@ final class GameWebView: WKWebView {
 final class CoopViewController: UIViewController, UIDocumentPickerDelegate, WKNavigationDelegate {
     private var webView: GameWebView!
     private let localServer = LocalAppServer()
+    var coordinatorRef: NativeCoopCoordinator { localServer.coordinator }
     private let bridge = NativeBridge()
     private var pendingPickerMode: String = "rom"
 
@@ -145,6 +156,7 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate, WKNa
         userContent.add(bridge, name: "haptic")
         userContent.add(bridge, name: "nativePicker")
         userContent.add(bridge, name: "textInputFocus")
+        userContent.add(bridge, name: "roomSend")
 
         let noSelectJs = """
         (function(){

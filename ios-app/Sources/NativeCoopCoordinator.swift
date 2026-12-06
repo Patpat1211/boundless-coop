@@ -60,6 +60,9 @@ final class NativeCoopCoordinator: NSObject {
     // UDP LAN discovery listener
     private var udpListenFd: Int32 = -1
     private var discoveredRooms: [String: [String: Any]] = [:]
+    private var lastLanRoomsKey: String = ""
+    private var cachedEndpoints: [[String: Any]] = []
+    private var cachedEndpointsAt: TimeInterval = 0
 
     var isHosting: Bool { hostListenFd >= 0 }
     var currentHostPort: UInt16? { hostListenFd >= 0 ? hostPort : nil }
@@ -109,14 +112,26 @@ final class NativeCoopCoordinator: NSObject {
                    (obj["type"] as? String) == "BB2_COOP_BEACON",
                    let rId = obj["roomId"] as? String,
                    let rPort = obj["port"] as? Int {
+                    // Ignore our own host UDP broadcast so we never wake WKWebView SSE every beacon tick!
+                    self.lock.lock()
+                    let isOwnRoom = !self.roomId.isEmpty && rId == self.roomId
+                    let inBattleNow = self.activeBattle != nil
+                    if isOwnRoom || inBattleNow {
+                        self.lock.unlock()
+                        continue
+                    }
                     var entry = obj
                     entry["connectEndpoint"] = "\(senderIp):\(rPort)"
                     entry["lastSeenAt"] = Date().timeIntervalSince1970 * 1000
-                    self.lock.lock()
                     self.discoveredRooms["\(rId)@\(senderIp):\(rPort)"] = entry
                     let list = self.activeDiscoveredRoomsUnlocked()
+                    let key = list.map { "\($0["roomId"] ?? "")|\($0["connectEndpoint"] ?? "")|\($0["activePlayers"] ?? 0)|\($0["inBattle"] ?? false)" }.sorted().joined(separator: ";")
+                    let changed = key != self.lastLanRoomsKey
+                    if changed { self.lastLanRoomsKey = key }
                     self.lock.unlock()
-                    self.onEventForUi?("lan_rooms", ["rooms": list])
+                    if changed {
+                        self.onEventForUi?("lan_rooms", ["rooms": list])
+                    }
                 }
             }
         }
@@ -179,10 +194,10 @@ final class NativeCoopCoordinator: NSObject {
             self.bonjourService = svc
         }
 
-        // Start UDP broadcast beacon every 1.5s
+        // Start low-power UDP broadcast beacon every 4.5s (paused during battle or when room is full -> saves iOS Wi-Fi radio heat!)
         startUdpBeacon(port: actualPort)
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.hostAcceptLoop(listenFd: fd)
         }
 
@@ -203,14 +218,23 @@ final class NativeCoopCoordinator: NSObject {
         udpBeaconFd = ufd
 
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 0.3, repeating: 1.5)
+        timer.schedule(deadline: .now() + 0.5, repeating: 4.5, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self = self, self.udpBeaconFd >= 0 else { return }
-            let endpoints = RoomCodeCodec.listNetworkEndpoints(port: port)
             self.lock.lock()
-            let activeCount = self.members.values.filter { $0.role != "waiting" }.count
+            let activeCount = self.members.values.filter { $0.role != "waiting" && $0.connected }.count
             let inBattle = self.activeBattle != nil
             self.lock.unlock()
+            // Skip broadcasting during active battle or when room is already full so Wi-Fi chip can enter low-power sleep!
+            if inBattle || activeCount >= Self.maxPlayers { return }
+
+            let now = Date().timeIntervalSince1970
+            var endpoints = self.cachedEndpoints
+            if endpoints.isEmpty || (now - self.cachedEndpointsAt) > 15.0 {
+                endpoints = RoomCodeCodec.listNetworkEndpoints(port: port)
+                self.cachedEndpoints = endpoints
+                self.cachedEndpointsAt = now
+            }
 
             for ep in endpoints {
                 guard let ip = ep["ip"] as? String,
@@ -232,7 +256,6 @@ final class NativeCoopCoordinator: NSObject {
                 ]
                 if let data = try? JSONSerialization.data(withJSONObject: msg) {
                     self.sendUdpPacket(fd: self.udpBeaconFd, data: data, ip: bcast, port: 7778)
-                    self.sendUdpPacket(fd: self.udpBeaconFd, data: data, ip: "255.255.255.255", port: 7778)
                 }
             }
         }
@@ -268,7 +291,7 @@ final class NativeCoopCoordinator: NSObject {
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleHostConnection(fd: cfd)
             }
         }
@@ -873,7 +896,7 @@ final class NativeCoopCoordinator: NSObject {
         var welcomeResult: [String: Any]?
         var rejectError: NSError?
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             self.readJsonLines(fd: fd) { msg in
                 let t = (msg["type"] as? String) ?? ""
