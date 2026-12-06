@@ -214,7 +214,7 @@ enum RomAndSaveUtils {
         let attr = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)) ?? [:]
         let srcSize = (attr[.size] as? UInt64) ?? 0
         let srcMtime = Int(((attr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|v210"
+        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|v220"
 
         let destURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.meta")
@@ -370,7 +370,41 @@ enum RomAndSaveUtils {
         do {
             try FileManager.default.copyItem(at: sourceURL, to: tmpURL)
             let outH = try FileHandle(forUpdating: tmpURL)
-            var appendCursor = ((usedRomSize + 511) / 512) * 512
+
+            // Scan backwards from EOF to find true last non-0xFF byte across the entire ROM image!
+            // Boundless Black 2 stores custom Battle Engine tables at 0x1DB03000..0x1DB6C0F7 beyond hdr[0x80].
+            let totalFileBytes = Int(srcSize)
+            var lastNonFFEnd = usedRomSize
+            let stepSize = 65536
+            var scanPos = totalFileBytes
+            while scanPos > usedRomSize {
+                let readStart = max(usedRomSize, scanPos - stepSize)
+                let readLen = scanPos - readStart
+                try outH.seek(toOffset: UInt64(readStart))
+                let buf = outH.readData(ofLength: readLen)
+                var hit = -1
+                if !buf.isEmpty {
+                    buf.withUnsafeBytes { raw in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        var idx = raw.count - 1
+                        while idx >= 0 {
+                            if ptr[idx] != 0xFF {
+                                hit = idx
+                                break
+                            }
+                            idx -= 1
+                        }
+                    }
+                }
+                if hit >= 0 {
+                    lastNonFFEnd = readStart + hit + 1
+                    break
+                }
+                scanPos = readStart
+            }
+
+            // Place relocated NARCs 1 MiB past the true last non-0xFF byte (64 KiB aligned)
+            var appendCursor = ((max(usedRomSize, lastNonFFEnd) + 0x100000 + 65535) / 65536) * 65536
 
             func writeOrRelocate(_ fid: Int, _ newBuf: Data) throws {
                 let oldStart = Int(readU32LE(fat, fid * 8))

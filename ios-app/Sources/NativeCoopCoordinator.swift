@@ -506,7 +506,31 @@ final class NativeCoopCoordinator: NSObject {
                 b["phase"] = "LOADING_STAGE"
                 activeBattle = b
                 let mMode = (b["mode"] as? String) ?? "DOUBLE_2P"
-                for p in parts { if let m = members[p] { writeJson(fd: m.fd, ["type": "BATTLE_LOAD_STAGE", "battleId": bId, "mode": mMode, "rngSeed": 123456]) } }
+                let enc = (b["encounter"] as? [String: Any]) ?? [:]
+                let diff = (b["difficulty"] as? String) ?? "Normal"
+                let rngSeed = Int.random(in: 1...0x7FFFFFFF)
+                var roster: [String: Any] = [:]
+                for (idx, pId) in parts.enumerated() {
+                    let pParty = (battleSelections[pId]?["selectedParty"] as? [[String: Any]]) ?? []
+                    roster[pId] = [
+                        "fieldPosition": idx,
+                        "name": members[pId]?.name ?? pId,
+                        "party": pParty
+                    ]
+                }
+                for p in parts {
+                    if let m = members[p] {
+                        writeJson(fd: m.fd, [
+                            "type": "BATTLE_LOAD_STAGE",
+                            "battleId": bId,
+                            "mode": mMode,
+                            "rngSeed": rngSeed,
+                            "difficulty": diff,
+                            "encounter": enc,
+                            "roster": roster
+                        ])
+                    }
+                }
             }
 
         case "BATTLE_STAGE_LOADED":
@@ -579,6 +603,47 @@ final class NativeCoopCoordinator: NSObject {
                     }
                 }
             }
+
+        case "BATTLE_INVITE_CANCEL":
+            if let inv = pendingInvite, (inv["initiatorId"] as? String) == pid {
+                let eligible = (inv["eligibleIds"] as? [String]) ?? []
+                let invId = (inv["inviteId"] as? String) ?? ""
+                pendingInvite = nil
+                inviteResponses = [:]
+                for tid in eligible {
+                    if let target = members[tid] {
+                        writeJson(fd: target.fd, ["type": "BATTLE_INVITE_EXPIRED", "inviteId": invId])
+                    }
+                }
+            }
+
+        case "BATTLE_CLIENT_FINISH":
+            // Real 3D DS battle finished natively inside emulator! Commit independent save receipt.
+            guard let b = activeBattle,
+                  let bId = b["battleId"] as? String,
+                  (msg["battleId"] as? String) == bId,
+                  let parts = b["participants"] as? [String] else { return }
+            let outcome = (msg["outcome"] as? String) ?? "WIN"
+            var receipts: [String: Any] = [:]
+            for p in parts {
+                receipts[p] = [
+                    "battleId": bId,
+                    "playerId": p,
+                    "outcome": outcome,
+                    "capturedPokemonForSave": (p == pid ? (msg["capturedPokemon"] as? [Any] ?? []) : [])
+                ]
+            }
+            for p in parts {
+                if let m = members[p] {
+                    writeJson(fd: m.fd, [
+                        "type": "BATTLE_FINAL_RESULT",
+                        "battleId": bId,
+                        "outcome": outcome,
+                        "perPlayerReceipts": receipts
+                    ])
+                }
+            }
+            activeBattle = nil
 
         default:
             break

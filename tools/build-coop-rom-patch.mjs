@@ -197,7 +197,16 @@ export function buildCoopRomAndPatch(
 
   const dstBuf = Buffer.from(srcBuf);
   const fatOff = dstBuf.readUInt32LE(0x48);
-  let appendCursor = Math.ceil(dstBuf.readUInt32LE(0x80) / 512) * 512;
+  const usedRomSize = dstBuf.readUInt32LE(0x80);
+  // Scan backwards from EOF so we NEVER overwrite Boundless Black 2's custom Battle Engine tables (0x1DB03000..0x1DB6C0F7)!
+  let lastNonFFEnd = usedRomSize;
+  for (let i = dstBuf.length - 1; i >= usedRomSize; i--) {
+    if (dstBuf[i] !== 0xFF) {
+      lastNonFFEnd = i + 1;
+      break;
+    }
+  }
+  let appendCursor = Math.ceil((Math.max(usedRomSize, lastNonFFEnd) + 0x100000) / 65536) * 65536;
 
   function writeOrRelocateRomFile(fid, newFileBuf) {
     const oldStart = dstBuf.readUInt32LE(fatOff + fid * 8);

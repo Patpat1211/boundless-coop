@@ -514,6 +514,45 @@ export class CoopRoomHost extends EventEmitter {
         break;
       }
 
+      case 'BATTLE_INVITE_CANCEL': {
+        if (this.pendingInvite && this.pendingInvite.initiatorId === sender.playerId) {
+          const inv = this.pendingInvite;
+          this.pendingInvite = null;
+          for (const tid of inv.eligibleIds) {
+            const target = this.players.get(tid);
+            if (target?.socket) {
+              sendJson(target.socket, { type: 'BATTLE_INVITE_EXPIRED', inviteId: inv.inviteId });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'BATTLE_CLIENT_FINISH': {
+        const b = this.activeBattle;
+        if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
+        const outcome = msg.outcome || 'WIN';
+        const perPlayerReceipts = {};
+        for (const pid of b.participants) {
+          perPlayerReceipts[pid] = {
+            battleId: b.battleId,
+            playerId: pid,
+            outcome,
+            capturedPokemonForSave: pid === sender.playerId ? (msg.capturedPokemon || []) : []
+          };
+        }
+        const finalPayload = { battleId: b.battleId, outcome, perPlayerReceipts };
+        this.completedBattles.set(b.battleId, finalPayload);
+        for (const pid of b.participants) {
+          const p = this.players.get(pid);
+          if (p) p.overworld.inBattle = false;
+          if (p?.socket) sendJson(p.socket, { type: 'BATTLE_FINAL_RESULT', ...finalPayload });
+        }
+        this.activeBattle = null;
+        this._broadcastRoomSnapshot('battle_finished');
+        break;
+      }
+
       case 'BATTLE_FETCH_RESULT': {
         if (msg.battleId && this.completedBattles.has(msg.battleId)) {
           sendJson(sender.socket, {

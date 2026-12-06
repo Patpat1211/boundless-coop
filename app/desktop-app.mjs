@@ -100,6 +100,65 @@ export async function startDesktopAppInstance(opts = {}) {
     return pSave;
   }
 
+  let cachedRomInfo = null;
+  function resolveDesktopRom() {
+    // Find any .nds in ROOT_DIR (supports v1.0.9, v1.0.8, etc., sorted newest/highest version first!)
+    const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
+    if (!rootFiles.length) return null;
+    const srcRom = path.join(ROOT_DIR, rootFiles[0]);
+    const st = fs.statSync(srcRom);
+    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|v220`;
+    if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
+      return cachedRomInfo;
+    }
+
+    fs.mkdirSync(path.join(ROOT_DIR, 'artifacts'), { recursive: true });
+    const baseName = path.basename(rootFiles[0], path.extname(rootFiles[0]));
+    const cachedTarget = path.join(ROOT_DIR, 'artifacts', `${baseName}-coop-ready.nds`);
+    const metaFile = `${cachedTarget}.meta`;
+    if (!fs.existsSync(cachedTarget) || !fs.existsSync(metaFile) || fs.readFileSync(metaFile, 'utf8') !== sig) {
+      applyDynamicBoundlessCoopPatchToFile(srcRom, cachedTarget);
+      fs.writeFileSync(metaFile, sig);
+    }
+
+    const targetPath = fs.existsSync(cachedTarget) ? cachedTarget : srcRom;
+    const fileSize = fs.statSync(targetPath).size;
+    let bootSize = fileSize;
+    const fd = fs.openSync(targetPath, 'r');
+    const hdr = Buffer.alloc(512);
+    fs.readSync(fd, hdr, 0, 512, 0);
+    const used = Math.min(fileSize, Math.max(8 * 1024 * 1024, hdr.readUInt32LE(0x80)));
+    let lastNonFFEnd = used;
+    const scanBuf = Buffer.allocUnsafe(65536);
+    for (let pos = fileSize; pos > used; ) {
+      const readStart = Math.max(used, pos - scanBuf.length);
+      const len = pos - readStart;
+      fs.readSync(fd, scanBuf, 0, len, readStart);
+      let hit = -1;
+      for (let i = len - 1; i >= 0; i--) {
+        if (scanBuf[i] !== 0xFF) { hit = i; break; }
+      }
+      if (hit >= 0) {
+        lastNonFFEnd = readStart + hit + 1;
+        break;
+      }
+      pos = readStart;
+    }
+    fs.closeSync(fd);
+    const aligned = Math.min(fileSize, Math.ceil((lastNonFFEnd + 0x100000) / 65536) * 65536);
+    if (aligned >= 8 * 1024 * 1024 && aligned <= fileSize) bootSize = aligned;
+
+    cachedRomInfo = {
+      sig,
+      targetPath,
+      name: `${baseName} (Co-op)`,
+      fileSize,
+      bootSize,
+      mode: 'coop-patched-copy'
+    };
+    return cachedRomInfo;
+  }
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${uiPort}`);
 
@@ -136,49 +195,6 @@ export async function startDesktopAppInstance(opts = {}) {
         zoneNames: Object.fromEntries(placeMap)
       }));
       return;
-    }
-
-    let cachedRomInfo = null;
-    function resolveDesktopRom() {
-      // Find any .nds in ROOT_DIR (supports v1.0.9, v1.0.8, etc., sorted newest/highest version first!)
-      const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
-      if (!rootFiles.length) return null;
-      const srcRom = path.join(ROOT_DIR, rootFiles[0]);
-      const st = fs.statSync(srcRom);
-      const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}`;
-      if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
-        return cachedRomInfo;
-      }
-
-      fs.mkdirSync(path.join(ROOT_DIR, 'artifacts'), { recursive: true });
-      const baseName = path.basename(rootFiles[0], path.extname(rootFiles[0]));
-      const cachedTarget = path.join(ROOT_DIR, 'artifacts', `${baseName}-coop-ready.nds`);
-      const metaFile = `${cachedTarget}.meta`;
-      if (!fs.existsSync(cachedTarget) || !fs.existsSync(metaFile) || fs.readFileSync(metaFile, 'utf8') !== sig) {
-        applyDynamicBoundlessCoopPatchToFile(srcRom, cachedTarget);
-        fs.writeFileSync(metaFile, sig);
-      }
-
-      const targetPath = fs.existsSync(cachedTarget) ? cachedTarget : srcRom;
-      const fileSize = fs.statSync(targetPath).size;
-      let bootSize = fileSize;
-      const fd = fs.openSync(targetPath, 'r');
-      const hdr = Buffer.alloc(512);
-      fs.readSync(fd, hdr, 0, 512, 0);
-      fs.closeSync(fd);
-      const used = hdr.readUInt32LE(0x80);
-      const aligned = Math.ceil(used / 65536) * 65536;
-      if (aligned >= 8 * 1024 * 1024 && aligned < fileSize) bootSize = aligned;
-
-      cachedRomInfo = {
-        sig,
-        targetPath,
-        name: `${baseName} (Co-op)`,
-        fileSize,
-        bootSize,
-        mode: 'coop-patched-copy'
-      };
-      return cachedRomInfo;
     }
 
     if (url.pathname === '/api/rom-meta' && req.method === 'GET') {

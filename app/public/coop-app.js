@@ -1,6 +1,7 @@
 import createDesmume from '/core/nds.js';
 import { DualScreenRenderer } from './shader-display.js';
 import { renderRemotePlayersOverlay } from './trainer-sprites.js';
+import { SPECIES_NAMES, TRAINER_NAMES, ZONE_NAMES_STATIC } from './game-data.js';
 
 const KEY_BITS = {
   RIGHT: 1 << 0,
@@ -57,7 +58,7 @@ const defaultPrefs = {
   globalBtnScale: 100,
   btnOpacity: 94,
   screenScale: 100,
-  audioGain: 180,
+  audioGain: 100,
   haptics: true,
   autoRun: false,
   edgeSmooth: true,
@@ -67,7 +68,9 @@ const defaultPrefs = {
 
 function loadPrefs() {
   try {
-    return { ...defaultPrefs, ...(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')) };
+    const saved = { ...defaultPrefs, ...JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') };
+    saved.audioGain = Number.isFinite(saved.audioGain) ? Math.min(100, Math.max(0, saved.audioGain)) : 100;
+    return saved;
   } catch {
     return { ...defaultPrefs };
   }
@@ -104,10 +107,17 @@ const state = {
   editingLayout: false,
   selectedWidget: 'DPad',
 
-  zoneNames: {},
+  zoneNames: { ...ZONE_NAMES_STATIC },
   localOverworld: null,
   localParty: [],
   partyRamOff: null,
+  gameDifficulty: 'Normal',
+  gameBadges: 0,
+  wasInBattleOverlay: false,
+  encounterPaused: false,
+  pendingEncounter: null,
+  coopBattleBackup: null,
+  autoCoopPrompt: true,
   prevWorldX: null,
   prevWorldZ: null,
   lastDir: 1,
@@ -151,8 +161,8 @@ function applyAppearanceAndLayout() {
   document.getElementById('lblGlobalOpacity').textContent = `${prefs.btnOpacity}%`;
   document.getElementById('rngScreenScale').value = String(prefs.screenScale);
   document.getElementById('lblScreenScale').textContent = `${prefs.screenScale}%`;
-  document.getElementById('rngAudioGain').value = String(prefs.audioGain ?? 180);
-  document.getElementById('lblAudioGain').textContent = `${prefs.audioGain ?? 180}%`;
+  document.getElementById('rngAudioGain').value = String(prefs.audioGain);
+  document.getElementById('lblAudioGain').textContent = `${prefs.audioGain}%`;
   document.getElementById('chkHaptics').checked = prefs.haptics;
   document.getElementById('chkAutoRun').checked = prefs.autoRun;
   document.getElementById('chkEdgeSmooth').checked = prefs.edgeSmooth;
@@ -431,10 +441,11 @@ document.getElementById('rtcClockSelect').addEventListener('change', (e) => {
   if (state.core?._setClockHours) state.core._setClockHours(hrs);
 });
 
-// ================= STUDIO-CLEAN STEREO RING BUFFER + DYNAMIC RATE CONTROL =================
+// ================= STEREO AUDIO =================
 let audioCtx = null;
-let audioNode = null;
 let audioEnabled = true;
+let audioResumePending = false;
+let appInBackground = false;
 
 const RING_SIZE = 32768; // Power-of-2 (~682ms at 48kHz)
 const RING_MASK = RING_SIZE - 1;
@@ -446,6 +457,19 @@ let ringWarmup = true;
 let lastOutL = 0.0;
 let lastOutR = 0.0;
 
+function resetAudioBuffer() {
+  ringWrite = 0;
+  ringReadPos = 0;
+  ringWarmup = true;
+  lastOutL = 0;
+  lastOutR = 0;
+}
+
+function configureCoreAudio(core) {
+  core._setSampleRate?.(audioCtx?.sampleRate ?? 44100);
+  core._setSpuPitch?.(1.0); // The core expects a multiplier; 1 is the original DS pitch.
+}
+
 function ringAvailable() {
   return (ringWrite - Math.floor(ringReadPos) + RING_SIZE) & RING_MASK;
 }
@@ -453,18 +477,18 @@ function ringAvailable() {
 function drainSpuIntoRingBuffer(effSpeed) {
   if (!state.core || !state.audioPtr) return;
   const got = state.core._fillAudioBuffer(2048);
-  if (got <= 0 || !audioEnabled) return;
+  if (got <= 0 || !audioEnabled || audioCtx?.state !== 'running' || document.hidden || appInBackground) return;
 
   const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, got * 2);
   const step = effSpeed > 1 ? effSpeed : 1;
   const inv = 1.0 / 32768.0;
 
+  // Keep playback close to the emulated frame after a long scheduling stall.
+  if (ringAvailable() > 8192) {
+    ringReadPos = (ringWrite - 4096) & RING_MASK;
+  }
   for (let i = 0; i < got; i += step) {
     const nextW = (ringWrite + 1) & RING_MASK;
-    // Prevent ring overwrite if audio tab was suspended; drop oldest gracefully
-    if (nextW === (Math.floor(ringReadPos) & RING_MASK)) {
-      ringReadPos = (Math.floor(ringReadPos) + 256) & RING_MASK;
-    }
     ringL[ringWrite] = i16[i * 2] * inv;
     ringR[ringWrite] = i16[i * 2 + 1] * inv;
     ringWrite = nextW;
@@ -481,63 +505,43 @@ syncAudioUi();
 
 function ensureAudioRunning() {
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtor) return;
+  if (!AudioCtor || !audioEnabled || document.hidden || appInBackground) return;
   if (!audioCtx) {
     audioCtx = new AudioCtor({ latencyHint: 'interactive' });
-    if (state.core) {
-      state.core._setSampleRate?.(audioCtx.sampleRate);
-      state.core._setSpuPitch?.(100);
-    }
-    audioNode = audioCtx.createScriptProcessor(2048, 0, 2);
+    resetAudioBuffer();
+    if (state.core) configureCoreAudio(state.core);
+    audioCtx.addEventListener('statechange', () => {
+      if (audioCtx.state !== 'running') resetAudioBuffer();
+    });
+    const audioNode = audioCtx.createScriptProcessor(2048, 0, 2);
     audioNode.onaudioprocess = (ev) => {
       const outL = ev.outputBuffer.getChannelData(0);
       const outR = ev.outputBuffer.getChannelData(1);
       const frames = outL.length;
 
-      if (!audioEnabled || !state.romLoaded) {
-        for (let i = 0; i < frames; i++) {
-          lastOutL *= 0.96;
-          lastOutR *= 0.96;
-          outL[i] = lastOutL;
-          outR[i] = lastOutR;
-        }
+      if (!audioEnabled || !state.romLoaded || document.hidden || appInBackground) {
+        outL.fill(0);
+        outR.fill(0);
         return;
       }
 
-      const avail = ringAvailable();
-      if (ringWarmup) {
-        if (avail < 2800) {
-          for (let i = 0; i < frames; i++) {
-            lastOutL *= 0.98;
-            lastOutR *= 0.98;
-            outL[i] = lastOutL;
-            outR[i] = lastOutR;
-          }
-          return;
-        }
-        ringWarmup = false;
-      }
-
-      if (avail < 64) {
-        // Smooth exponential decay instead of hard 0 cliff — zero pop/click!
-        ringWarmup = true;
-        for (let i = 0; i < frames; i++) {
-          lastOutL *= 0.985;
-          lastOutR *= 0.985;
-          outL[i] = lastOutL;
-          outR[i] = lastOutR;
-        }
+      const available = ringAvailable();
+      if (ringWarmup && available < 3600) {
+        outL.fill(0);
+        outR.fill(0);
         return;
       }
+      ringWarmup = false;
 
-      // RetroArch / Delta style Dynamic Rate Control: smoothly keeps ~3600 samples (~75ms) buffered!
-      const drift = avail - 3600;
+      // Allow small timing corrections between the emulation and device audio clocks.
+      const drift = available - 3600;
       const rate = Math.max(0.993, Math.min(1.007, 1.0 + drift * 0.0000018));
-      const gain = (prefs.audioGain ?? 180) / 100.0;
+      const gain = (prefs.audioGain) / 100.0;
 
       for (let i = 0; i < frames; i++) {
         const curAvail = (ringWrite - Math.floor(ringReadPos) + RING_SIZE) & RING_MASK;
         if (curAvail <= 2) {
+          ringWarmup = true;
           lastOutL *= 0.985;
           lastOutR *= 0.985;
           outL[i] = lastOutL;
@@ -548,11 +552,8 @@ function ensureAudioRunning() {
         const idx1 = (idx0 + 1) & RING_MASK;
         const frac = ringReadPos - Math.floor(ringReadPos);
 
-        const sL = (ringL[idx0] + (ringL[idx1] - ringL[idx0]) * frac) * gain;
-        const sR = (ringR[idx0] + (ringR[idx1] - ringR[idx0]) * frac) * gain;
-        // Soft limiter prevents harsh clipping at high volume
-        lastOutL = sL > 1 ? 1 : (sL < -1 ? -1 : sL * (1.5 - 0.5 * sL * sL) * 0.82);
-        lastOutR = sR > 1 ? 1 : (sR < -1 ? -1 : sR * (1.5 - 0.5 * sR * sR) * 0.82);
+        lastOutL = (ringL[idx0] + (ringL[idx1] - ringL[idx0]) * frac) * gain;
+        lastOutR = (ringR[idx0] + (ringR[idx1] - ringR[idx0]) * frac) * gain;
         outL[i] = lastOutL;
         outR[i] = lastOutR;
 
@@ -562,16 +563,20 @@ function ensureAudioRunning() {
     };
     audioNode.connect(audioCtx.destination);
   }
-  if (audioCtx.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
+  const needsResume = audioCtx.state === 'suspended' || audioCtx.state === 'interrupted';
+  if (needsResume && (!audioResumePending || navigator.userActivation?.isActive)) {
+    resetAudioBuffer();
+    audioResumePending = true;
+    audioCtx.resume().catch(() => {}).finally(() => { audioResumePending = false; });
   }
 }
 
 function toggleAudio() {
   if (state.editingLayout) return;
   triggerHaptic('light');
-  ensureAudioRunning();
   audioEnabled = !audioEnabled;
+  resetAudioBuffer();
+  if (audioEnabled) ensureAudioRunning();
   syncAudioUi();
 }
 document.getElementById('btnAudio').addEventListener('click', toggleAudio);
@@ -580,6 +585,9 @@ window.addEventListener('pointerdown', () => {
   if (audioEnabled) ensureAudioRunning();
 }, { passive: true });
 window.addEventListener('touchstart', () => {
+  if (audioEnabled) ensureAudioRunning();
+}, { passive: true });
+window.addEventListener('touchend', () => {
   if (audioEnabled) ensureAudioRunning();
 }, { passive: true });
 
@@ -764,8 +772,7 @@ async function ensureCore() {
   if (state.core) return state.core;
   globalThis.wasmReady = () => {};
   const core = await createDesmume({ locateFile: (p) => `/core/${p}` });
-  core._setSampleRate?.(audioCtx ? audioCtx.sampleRate : 44100);
-  core._setSpuPitch?.(100);
+  configureCoreAudio(core);
   core._setEdgeSmoothing?.(prefs.edgeSmooth ? 1 : 0);
   state.core = core;
   return core;
@@ -839,10 +846,120 @@ async function applyBundledBpsInPlaceIfCleanRom(core, romPtr, totalSize) {
   }
 }
 
-async function bootPreparedServerRom() {
+// DeSmuME's WASM BackupDevice reads its own in-memory DSV, not MEMFS.
+const RAW_GAME_SAVE_SIZE = 1024 * 1024;
+const DSV_FOOTER_SIZE = 122;
+const DSV_COOKIE = new TextEncoder().encode('|-DESMUME SAVE-|');
+const DSV_DESCRIPTION = new TextEncoder().encode('|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:');
+const GAME_SAVE_SETTLE_MS = 120;
+const GAME_SAVE_RETRY_MS = 1500;
+let gameSaveDirty = false;
+let gameSaveWriteAt = 0;
+let gameSaveWrite = null;
+
+function gameSaveRaw(bytes) {
+  const cookieAt = bytes.length - DSV_COOKIE.length;
+  const hasFooter = cookieAt >= 0 && DSV_COOKIE.every((byte, index) => bytes[cookieAt + index] === byte);
+  const raw = hasFooter ? bytes.subarray(0, -DSV_FOOTER_SIZE) : bytes;
+  if (raw.length !== RAW_GAME_SAVE_SIZE && raw.length !== RAW_GAME_SAVE_SIZE / 2) {
+    throw new Error('Tệp save phải là bản .sav hoặc .dsv của Boundless Black 2 (512 KB hoặc 1 MB).');
+  }
+  if (raw.length === RAW_GAME_SAVE_SIZE) return raw;
+  const padded = new Uint8Array(RAW_GAME_SAVE_SIZE).fill(0xff);
+  padded.set(raw);
+  return padded;
+}
+
+function seedCoreGameSave(core, raw) {
+  const dsv = new Uint8Array(RAW_GAME_SAVE_SIZE + DSV_FOOTER_SIZE);
+  dsv.set(raw ?? new Uint8Array(RAW_GAME_SAVE_SIZE).fill(0xff));
+  dsv.set(DSV_DESCRIPTION, RAW_GAME_SAVE_SIZE);
+  const footer = new DataView(dsv.buffer, RAW_GAME_SAVE_SIZE + 82);
+  [RAW_GAME_SAVE_SIZE, RAW_GAME_SAVE_SIZE, 7, 3, RAW_GAME_SAVE_SIZE, 0]
+    .forEach((value, index) => footer.setUint32(index * 4, value, true));
+  dsv.set(DSV_COOKIE, dsv.length - DSV_COOKIE.length);
+  const ptr = core._savGetPointer(dsv.length) >>> 0;
+  if (!ptr) throw new Error('Không thể cấp bộ nhớ để nạp save.');
+  core.HEAPU8.set(dsv, ptr);
+}
+
+function setGameSaveStatus(message) {
+  document.getElementById('saveStatusText').textContent = message;
+}
+
+async function readStoredGameSave() {
+  const response = await fetch('/api/save?format=sav', { cache: 'no-store' });
+  if (response.status === 204 || response.status === 404) return null;
+  if (!response.ok) throw new Error(`Không đọc được save (HTTP ${response.status}).`);
+  return gameSaveRaw(new Uint8Array(await response.arrayBuffer()));
+}
+
+async function bootCoreWithGameSave(core, size) {
+  const raw = await readStoredGameSave();
+  seedCoreGameSave(core, raw);
+  const rc = core._loadROM(size);
+  if (rc !== 0) throw new Error(`Không mở được ROM (mã ${rc}).`);
+  core._savUpdateChangeFlag();
+  setGameSaveStatus(raw?.some(byte => byte !== 0xff)
+    ? 'Đã nạp save trong game. Chọn Continue ở màn hình tiêu đề.'
+    : 'Chưa có save trong game. Tiến độ được lưu khi chọn Save trong game.');
+}
+
+function noteGameSaveChanges(nowMs) {
+  if (state.romLoaded && state.core._savUpdateChangeFlag()) {
+    gameSaveDirty = true;
+    gameSaveWriteAt = nowMs + GAME_SAVE_SETTLE_MS;
+  }
+}
+
+async function persistGameSave(raw) {
+  const response = await fetch('/api/save', { method: 'POST', body: raw });
+  if (!response.ok || !(await response.json()).ok) {
+    throw new Error('Bộ nhớ thiết bị từ chối lưu.');
+  }
+  const saved = await readStoredGameSave();
+  if (!saved || !saved.every((byte, index) => byte === raw[index])) {
+    throw new Error('Dữ liệu đọc lại không khớp với bản vừa lưu.');
+  }
+}
+
+function flushGameSave() {
+  if (gameSaveWrite) return gameSaveWrite;
+  if (!gameSaveDirty) return Promise.resolve(true);
+  gameSaveDirty = false;
+  gameSaveWrite = (async () => {
+    const core = state.core;
+    const size = core._savGetSize();
+    const ptr = core._savGetPointer(0) >>> 0;
+    if (!ptr || !size) throw new Error('Giả lập chưa có dữ liệu save.');
+    const bytes = core.HEAPU8.slice(ptr, ptr + size);
+    await persistGameSave(gameSaveRaw(bytes));
+    setGameSaveStatus(`Đã lưu trong game lúc ${new Date().toLocaleTimeString()}.`);
+    return true;
+  })().catch(error => {
+    gameSaveDirty = true;
+    gameSaveWriteAt = performance.now() + GAME_SAVE_RETRY_MS;
+    setGameSaveStatus(`Chưa lưu được. App sẽ thử lại. ${error.message}`);
+    return false;
+  }).finally(() => {
+    gameSaveWrite = null;
+  });
+  return gameSaveWrite;
+}
+
+async function finishGameSave() {
+  noteGameSaveChanges(performance.now());
+  if (!await flushGameSave()) return false;
+  // A newer change may have arrived while the previous write was in progress.
+  return flushGameSave();
+}
+
+async function bootPreparedServerRom({ importedSave = false } = {}) {
   if (state.loadingBusy) return;
   state.loadingBusy = true;
   try {
+    ensureAudioRunning();
+    if (!importedSave && !await finishGameSave()) throw new Error('Chưa ghi xong save hiện tại.');
     setBootProgressText('Đang kiểm tra tệp ROM & bản vá Co-op...');
     const metaRes = await fetch('/api/rom-meta');
     if (!metaRes.ok) {
@@ -859,19 +976,7 @@ async function bootPreparedServerRom() {
     const bootSize = meta.bootSize;
 
     setBootProgressText('Đang khởi động máy Nintendo DS...');
-    ensureAudioRunning();
     const core = await ensureCore();
-    if (audioCtx) core._setSampleRate?.(audioCtx.sampleRate);
-
-    // Load independent save into MEMFS prior to _loadROM so CONTINUE appears immediately
-    try {
-      const savRes = await fetch('/api/save?format=sav');
-      if (savRes.status === 200) {
-        const savBytes = new Uint8Array(await savRes.arrayBuffer());
-        try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
-        document.getElementById('saveStatusText').textContent = `Đã nạp Save riêng (${(savBytes.byteLength / 1024).toFixed(0)} KB).`;
-      }
-    } catch {}
 
     const romPtr = core._prepareRomBuffer(bootSize) >>> 0;
     const CHUNK = 64 * 1024 * 1024; // 64MB fast loopback chunks (~0.45s total!)
@@ -885,13 +990,11 @@ async function bootPreparedServerRom() {
       core.HEAPU8.set(new Uint8Array(ab), romPtr + offset);
     }
 
-    const rc = core._loadROM(bootSize);
-    if (rc !== 0) {
-      throw new Error(`_loadROM trả mã lỗi ${rc}. Hãy kiểm tra đúng file ROM .nds!`);
-    }
+    await bootCoreWithGameSave(core, bootSize);
 
     state.fbPtr = core._getSymbol(4) >>> 0;
     state.audioPtr = core._getSymbol(6) >>> 0;
+    resetAudioBuffer();
     state.mainMemPtr = core._getSymbol(7) >>> 0;
     state.partyRamOff = null;
     state.romLoaded = true;
@@ -913,15 +1016,9 @@ async function handleBrowserPickedRom(file) {
   if (!file || state.loadingBusy) return;
   state.loadingBusy = true;
   try {
+    if (!await finishGameSave()) throw new Error('Chưa ghi xong save hiện tại.');
     setBootProgressText(`Đang khởi tạo core cho ${file.name}...`);
     const core = await ensureCore();
-    try {
-      const savRes = await fetch('/api/save?format=sav');
-      if (savRes.status === 200) {
-        const savBytes = new Uint8Array(await savRes.arrayBuffer());
-        try { core.FS.writeFile('/rom.sav', savBytes); } catch {}
-      }
-    } catch {}
 
     const romPtr = core._prepareRomBuffer(file.size) >>> 0;
     const CHUNK = 16 * 1024 * 1024;
@@ -932,11 +1029,11 @@ async function handleBrowserPickedRom(file) {
       core.HEAPU8.set(new Uint8Array(ab), romPtr + pos);
     }
     const patched = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
-    const rc = core._loadROM(file.size);
-    if (rc !== 0) throw new Error(`Mã lỗi _loadROM=${rc}`);
+    await bootCoreWithGameSave(core, file.size);
 
     state.fbPtr = core._getSymbol(4) >>> 0;
     state.audioPtr = core._getSymbol(6) >>> 0;
+    resetAudioBuffer();
     state.mainMemPtr = core._getSymbol(7) >>> 0;
     state.partyRamOff = null;
     state.romLoaded = true;
@@ -970,22 +1067,28 @@ for (const inputId of ['romFileInputQuick', 'romFileInput']) {
 
 for (const saveId of ['saveFileInputQuick', 'saveFileInput']) {
   const el = document.getElementById(saveId);
-  el.parentElement.addEventListener('click', (e) => {
-    if (isNativeIOS) {
-      e.preventDefault();
-      triggerHaptic('light');
-      window.webkit.messageHandlers.nativePicker.postMessage('save');
-    }
+  el.parentElement.addEventListener('click', async (e) => {
+    if (!isNativeIOS) return;
+    e.preventDefault();
+    if (state.loadingBusy) return;
+    if (!await finishGameSave()) return alert('Chưa ghi xong save hiện tại.');
+    triggerHaptic('light');
+    window.webkit.messageHandlers.nativePicker.postMessage('save');
   });
   el.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const ab = await file.arrayBuffer();
-    const res = await fetch('/api/save', { method: 'POST', body: ab });
-    const data = await res.json();
-    if (data.ok) {
-      document.getElementById('saveStatusText').textContent = `Đã nhập Save ${file.name} thành công!`;
-      setBootProgressText(`Đã nhập Save ${file.name} — bấm Vào Game Ngay để chơi tiếp CONTINUE!`);
+    if (!file || state.loadingBusy) return;
+    state.loadingBusy = true;
+    try {
+      if (!await finishGameSave()) throw new Error('Chưa ghi xong save hiện tại.');
+      await persistGameSave(gameSaveRaw(new Uint8Array(await file.arrayBuffer())));
+      setGameSaveStatus(`Đã nhập ${file.name}. Nạp lại ROM để chọn Continue.`);
+      setBootProgressText(`Đã nhập ${file.name}. Nạp lại ROM để chọn Continue.`);
+    } catch (error) {
+      alert(`Không thể nhập save. ${error.message}`);
+    } finally {
+      e.target.value = '';
+      state.loadingBusy = false;
     }
   });
 }
@@ -995,8 +1098,11 @@ window.__onNativeFileImported = (kind, fileName) => {
     setBootProgressText(`Đã lưu vĩnh viễn ${fileName} vào App! Đang khởi động...`);
     bootPreparedServerRom();
   } else if (kind === 'save') {
-    document.getElementById('saveStatusText').textContent = `Đã nhập Save ${fileName} vào App!`;
-    setBootProgressText(`Đã nhập Save ${fileName} — bấm Vào Game Ngay để vào CONTINUE!`);
+    gameSaveDirty = false;
+    if (state.romLoaded) state.core._savUpdateChangeFlag();
+    setGameSaveStatus(`Đã nhập ${fileName}. Chọn Continue sau khi khởi động game.`);
+    setBootProgressText(`Đã nhập ${fileName}. Bấm Vào Game Ngay để chọn Continue.`);
+    if (state.romLoaded) bootPreparedServerRom({ importedSave: true });
   }
 };
 
@@ -1007,8 +1113,12 @@ window.__onNativeFileError = (msg) => {
 
 document.getElementById('btnQuickStartRom').addEventListener('click', bootPreparedServerRom);
 document.getElementById('btnAutoLoadRom').addEventListener('click', bootPreparedServerRom);
-document.getElementById('btnExportDsv').addEventListener('click', () => { window.location.href = '/api/save?format=dsv'; });
-document.getElementById('btnExportSav').addEventListener('click', () => { window.location.href = '/api/save?format=sav'; });
+for (const [buttonId, format] of [['btnExportDsv', 'dsv'], ['btnExportSav', 'sav']]) {
+  document.getElementById(buttonId).addEventListener('click', async () => {
+    if (await finishGameSave()) window.location.href = `/api/save?format=${format}`;
+    else alert('Chưa ghi xong save hiện tại.');
+  });
+}
 
 // Check on launch if ROM is already stored inside the App!
 fetch('/api/rom-meta').then(r => r.ok ? r.json() : null).then(meta => {
@@ -1064,6 +1174,8 @@ async function loadStateFromSlot(slot) {
   state.core.HEAPU8.set(entry.bytes, ptr);
   const ok = state.core._stateLoad();
   if (ok) {
+    configureCoreAudio(state.core);
+    resetAudioBuffer();
     state.partyRamOff = null;
     document.getElementById('stateStatusBadge').textContent = `Đã nạp Ô ${slot}`;
     closeSheet();
@@ -1360,20 +1472,167 @@ document.getElementById('btnAddCustomAr').addEventListener('click', () => {
   triggerHaptic('medium');
 });
 
-// ================= LIVE RAM BRIDGE (COORDINATES + PARTY) =================
-function pollBw2Ram() {
+// ================= LIVE RAM BRIDGE (COORDINATES, PARTY, DIFFICULTY, BATTLE SETUP) =================
+const OV36_BATTLE_MAGIC = 0xB083B5F0;
+const BTL_SETUP_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x73, 0x65, 0x74, 0x75, 0x70, 0x2E, 0x63, 0x00]; // "btl_setup.c\0"
+
+function bytesToBase64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s);
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function decodeMonNickname(uView) {
+  let nick = '';
+  for (let c = 0; c < 11; c++) {
+    const ch = uView.getUint16(64 + c * 2, true);
+    if (ch === 0xFFFF || ch === 0) break;
+    nick += String.fromCharCode(ch);
+  }
+  return nick;
+}
+
+function locateSavePartyOff(dv) {
+  if (state.partyRamOff !== null) {
+    if (dv.getUint32(state.partyRamOff, true) === 6) {
+      const c = dv.getUint32(state.partyRamOff + 4, true);
+      if (c >= 1 && c <= 6 && readFullPartyMon(dv, state.partyRamOff + 8)) return state.partyRamOff;
+    }
+  }
+  // Verified Boundless Black 2 (IMWE) SaveBlock PokeParty offset is 0x2534B4!
+  for (const fastOff of [0x2534B4, 0x2234B4]) {
+    if (dv.getUint32(fastOff, true) === 6) {
+      const cnt = dv.getUint32(fastOff + 4, true);
+      if (cnt >= 1 && cnt <= 6 && readFullPartyMon(dv, fastOff + 8)) {
+        state.partyRamOff = fastOff;
+        return fastOff;
+      }
+    }
+  }
+  for (let off = 0x20C000; off < 0x280000; off += 4) {
+    if (dv.getUint32(off, true) === 6) {
+      const cnt = dv.getUint32(off + 4, true);
+      if (cnt >= 1 && cnt <= 6 && readFullPartyMon(dv, off + 8)) {
+        state.partyRamOff = off;
+        return off;
+      }
+    }
+  }
+  return null;
+}
+
+function readPartyAtOffset(heap, dv, baseOff) {
+  const cnt = dv.getUint32(baseOff + 4, true);
+  if (cnt < 1 || cnt > 6) return [];
+  const list = [];
+  for (let s = 0; s < cnt; s++) {
+    const mOff = baseOff + 8 + s * 220;
+    const m = readFullPartyMon(dv, mOff);
+    if (!m) continue;
+    const ivFlags = m.uView.getUint32(48, true);
+    const spName = SPECIES_NAMES[m.species] || `Pokémon #${m.species}`;
+    const nick = decodeMonNickname(m.uView);
+    const rawSlice = heap.subarray(state.mainMemPtr + mOff, state.mainMemPtr + mOff + 220);
+    list.push({
+      slot: s,
+      pid: m.pid >>> 0,
+      species: m.species,
+      speciesName: spName,
+      nickname: nick && nick !== spName ? nick : spName,
+      level: m.stats[4],
+      hp: m.sView.getUint16(6, true),
+      maxHp: m.sView.getUint16(8, true),
+      isEgg: ((ivFlags >>> 30) & 1) !== 0,
+      rawEncryptedBase64: bytesToBase64(rawSlice)
+    });
+  }
+  return list;
+}
+
+function scanLiveBtlSetup(heap, dv) {
+  const ramStart = state.mainMemPtr;
+  const searchEnd = 0x3E0000;
+  for (let off = 0x200000; off < searchEnd; off++) {
+    if (heap[ramStart + off] !== 0x62) continue;
+    let match = true;
+    for (let k = 1; k < BTL_SETUP_TAG.length; k++) {
+      if (heap[ramStart + off + k] !== BTL_SETUP_TAG[k]) { match = false; break; }
+    }
+    if (!match) continue;
+    const cand = off + 0x18;
+    if (cand + 0x60 >= 4 * 1024 * 1024) continue;
+    const p0 = dv.getUint32(cand + 0x24, true);
+    const p1 = dv.getUint32(cand + 0x28, true);
+    if (p0 >= 0x02200000 && p0 < 0x023F0000 && p1 >= 0x02200000 && p1 < 0x023F0000) {
+      const btlCompetitor = dv.getUint32(cand + 0x00, true);
+      const btlStyle = dv.getUint32(cand + 0x04, true);
+      const trData1Ptr = dv.getUint32(cand + 0x4C, true);
+      const trainerId = (trData1Ptr >= 0x02200000 && trData1Ptr < 0x023F0000)
+        ? dv.getUint32(trData1Ptr - 0x02000000 + 4, true)
+        : 0;
+      const party0Off = p0 - 0x02000000;
+      const party1Off = p1 - 0x02000000;
+      const enemyParty = readPartyAtOffset(heap, dv, party1Off);
+      const isWild = btlCompetitor === 0 || trData1Ptr === 0;
+      const trainerName = (!isWild && trainerId > 0) ? (TRAINER_NAMES[trainerId] || `Trainer #${trainerId}`) : '';
+      return {
+        btlSetupOff: cand,
+        kind: isWild ? 'wild' : 'trainer',
+        btlStyle,
+        trainerId,
+        trainerName,
+        party0Off,
+        party1Off,
+        enemyParty,
+        enemySummary: enemyParty.map(m => `${m.speciesName} Lv.${m.level}`).join(', ') || (isWild ? 'Pokémon Hoang Dã' : 'Đội NPC')
+      };
+    }
+  }
+  return null;
+}
+
+function readGameProgressionFromRam(dv) {
+  if (state.partyRamOff === null) return;
+  // Verified Gen 5 BW2 offsets relative to SaveParty (0x18E00 -> 0x2534B4):
+  // Misc (+0x8300): Money u32 @ +0, Badges bitmask u8 @ +4
+  // KeySystem (+0xCA00): Active Difficulty u8 @ +0x34 (0=Normal, 1=Easy, 2=Challenge)
+  const badgesOff = state.partyRamOff + 0x8304;
+  if (badgesOff < 4 * 1024 * 1024) {
+    let bMask = dv.getUint8(badgesOff);
+    let count = 0;
+    while (bMask) { count += bMask & 1; bMask >>>= 1; }
+    state.gameBadges = count;
+  }
+  const diffOff = state.partyRamOff + 0xCA34;
+  if (diffOff < 4 * 1024 * 1024) {
+    const dCode = dv.getUint8(diffOff);
+    state.gameDifficulty = dCode === 1 ? 'Easy' : (dCode === 2 ? 'Challenge' : 'Normal');
+  }
+  const badgeEl = document.getElementById('gameDiffBadge');
+  if (badgeEl) {
+    badgeEl.textContent = `Độ khó game: ${state.gameDifficulty} · ${state.gameBadges} Huy hiệu`;
+  }
+}
+
+function pollBw2Ram(forceParty = false) {
   if (!state.romLoaded || !state.core) return;
   const heap = state.core.HEAPU8;
   const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
 
   const fieldPtr = dv.getUint32(0x092290, true);
+  const ov36Word = dv.getUint32(0x17F600, true);
   let zoneId = dv.getUint16(0x20F310, true);
   const tileX = dv.getUint16(0x20F35C, true);
   const tileZ = dv.getUint16(0x20F35E, true);
   const tileY = dv.getInt16(0x20F360, true);
   let worldX = dv.getInt32(0x20F364, true) / 65536.0;
   let worldZ = dv.getInt32(0x20F368, true) / 65536.0;
-  let fieldLoaded = false;
 
   if (fieldPtr >= 0x021F0000 && fieldPtr < 0x023E0000) {
     const fOff = fieldPtr - 0x02000000;
@@ -1385,7 +1644,6 @@ function pollBw2Ram() {
       if (Math.abs(fx - tileX) < 4 && Math.abs(fz - tileZ) < 4) {
         worldX = fx;
         worldZ = fz;
-        fieldLoaded = true;
       }
     }
   }
@@ -1406,8 +1664,8 @@ function pollBw2Ram() {
   state.prevWorldX = worldX;
   state.prevWorldZ = worldZ;
 
-  const inBattle = valid && !fieldLoaded && fieldPtr === 0;
-  const placeName = state.zoneNames[zoneId] || `Zone ${zoneId}`;
+  const inBattleOverlay = valid && ov36Word === OV36_BATTLE_MAGIC;
+  const placeName = state.zoneNames[zoneId] || ZONE_NAMES_STATIC[zoneId] || `Zone ${zoneId}`;
 
   state.localOverworld = {
     valid,
@@ -1421,7 +1679,7 @@ function pollBw2Ram() {
     dir: state.lastDir,
     moving,
     walkFrame: state.walkFrame,
-    inBattle: inBattle || !!state.activeBattle
+    inBattle: inBattleOverlay || !!state.activeBattle
   };
 
   const hudTag = document.getElementById('hudLocationTag');
@@ -1437,42 +1695,54 @@ function pollBw2Ram() {
     hudTag.classList.add('hidden');
   }
 
-  // IMPORTANT: Only scan for Party RAM offset once every 2 seconds AND only when player is in overworld!
-  // Prevents main-thread lag during Intro / Title Screen!
-  if (valid && state.partyRamOff === null && (frameCounter % 120 === 0)) {
-    for (let off = 0x20C000; off < 0x228000; off += 4) {
-      if (dv.getUint32(off, true) === 6) {
-        const cnt = dv.getUint32(off + 4, true);
-        if (cnt >= 1 && cnt <= 6 && readFullPartyMon(dv, off + 8)) {
-          state.partyRamOff = off;
-          break;
-        }
-      }
-    }
+  // Fast-path SaveParty read (0.001ms at 0x2534B4, zero lag during Title Screen!)
+  if (valid && (forceParty || (state.partyRamOff === null && frameCounter % 60 === 0))) {
+    locateSavePartyOff(dv);
   }
-  if (state.partyRamOff !== null && (frameCounter % 60 === 0)) {
-    const cnt = dv.getUint32(state.partyRamOff + 4, true);
-    if (cnt >= 1 && cnt <= 6) {
-      const party = [];
-      for (let s = 0; s < cnt; s++) {
-        const m = readFullPartyMon(dv, state.partyRamOff + 8 + s * 220);
-        if (m) {
-          const ivFlags = m.uView.getUint32(48, true);
-          party.push({
-            slot: s,
-            pid: m.pid,
-            species: m.species,
-            speciesName: `Pokémon #${m.species}`,
-            level: m.stats[4],
-            hp: m.sView.getUint16(6, true),
-            maxHp: m.sView.getUint16(8, true),
-            isEgg: ((ivFlags >>> 30) & 1) !== 0
-          });
-        }
-      }
+  if (state.partyRamOff !== null && (forceParty || frameCounter % 45 === 0) && !state.coopBattleBackup) {
+    const party = readPartyAtOffset(heap, dv, state.partyRamOff);
+    if (party.length) {
       state.localParty = party;
+      const previewEl = document.getElementById('livePartyPreview');
+      if (previewEl) {
+        previewEl.textContent = 'Đội hình thực trong game: ' + party.map(m => `${m.speciesName} Lv.${m.level} (${m.hp}/${m.maxHp})`).join(' · ');
+      }
+    }
+    readGameProgressionFromRam(dv);
+  }
+}
+
+function checkBattleOverlayEdge() {
+  if (!state.romLoaded || !state.core) return false;
+  const heap = state.core.HEAPU8;
+  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  const ov36Word = dv.getUint32(0x17F600, true);
+  const zoneId = dv.getUint16(0x20F310, true);
+  const inBattleNow = zoneId > 0 && zoneId < 1300 && ov36Word === OV36_BATTLE_MAGIC;
+
+  // Rising edge: DS game JUST loaded Battle Overlay 36 with live BtlSetup in RAM!
+  if (!state.wasInBattleOverlay && inBattleNow) {
+    state.wasInBattleOverlay = true;
+    if (state.myPlayerId && state.autoCoopPrompt && !state.activeBattle && !state.coopBattleBackup && state.peersMap.size > 0) {
+      pollBw2Ram(true);
+      const btlInfo = scanLiveBtlSetup(heap, dv);
+      if (btlInfo) {
+        state.pendingEncounter = btlInfo;
+        state.encounterPaused = true;
+        resetAudioBuffer();
+        openEncounterChoiceModal(btlInfo);
+        return true; // Stop running further subframes immediately!
+      }
+    }
+  } else if (state.wasInBattleOverlay && !inBattleNow) {
+    // Falling edge: Real 3D DS battle just finished and returned to Overworld!
+    state.wasInBattleOverlay = false;
+    state.pendingEncounter = null;
+    if (state.coopBattleBackup) {
+      restorePartyAfterCoopBattle();
     }
   }
+  return false;
 }
 
 // ================= EXACT 59.8261 HZ DS FRAME PACER (60Hz & 120Hz PROMOTION SAFE!) =================
@@ -1485,17 +1755,17 @@ let lastSentKey = '';
 
 function tickFrame(nowMs) {
   requestAnimationFrame(tickFrame);
-  if (!state.romLoaded || !state.core) {
+  if (!state.romLoaded || !state.core || state.loadingBusy || state.encounterPaused) {
     lastRafTime = nowMs;
     return;
   }
 
   if (!lastRafTime) lastRafTime = nowMs;
-  const elapsed = Math.min(50, Math.max(0, nowMs - lastRafTime));
+  const elapsed = Math.max(0, nowMs - lastRafTime);
   lastRafTime = nowMs;
-  frameAccumMs += elapsed;
+  frameAccumMs = Math.min(3 * DS_FRAME_MS, frameAccumMs + elapsed);
 
-  if (frameAccumMs < DS_FRAME_MS * 0.88) {
+  if (frameAccumMs < DS_FRAME_MS) {
     // On 120Hz ProMotion screens, interpolate remote Co-op sprites smoothly even on intermediate display frames!
     if (state.peersMap.size > 0) {
       renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
@@ -1504,12 +1774,8 @@ function tickFrame(nowMs) {
   }
 
   // Consume 1 logical DS frame tick (or catch up max 2 if behind)
-  let catchupTicks = 0;
-  while (frameAccumMs >= DS_FRAME_MS * 0.88 && catchupTicks < 2) {
-    frameAccumMs -= DS_FRAME_MS;
-    catchupTicks++;
-  }
-  if (frameAccumMs < 0) frameAccumMs = 0;
+  const catchupTicks = Math.min(2, Math.floor(frameAccumMs / DS_FRAME_MS));
+  frameAccumMs -= catchupTicks * DS_FRAME_MS;
 
   let combinedKeys = state.kbKeysMask | state.padKeysMask;
   const dpadPressed = (combinedKeys & (KEY_BITS.UP | KEY_BITS.DOWN | KEY_BITS.LEFT | KEY_BITS.RIGHT)) !== 0;
@@ -1528,6 +1794,9 @@ function tickFrame(nowMs) {
       state.touchY
     );
     drainSpuIntoRingBuffer(effSpeed);
+    if (checkBattleOverlayEdge()) {
+      break;
+    }
   }
 
   const heap = state.core.HEAPU8;
@@ -1546,7 +1815,7 @@ function tickFrame(nowMs) {
   // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
   if (frameCounter % 4 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid) {
     const ow = state.localOverworld;
-    const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.inBattle ? 1 : 0}`;
+    const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.inBattle ? 1 : 0}:${state.gameDifficulty}:${state.gameBadges}`;
     if (curKey !== lastSentKey || (frameCounter % 92 === 0)) {
       lastSentKey = curKey;
       syncInFlight = true;
@@ -1556,23 +1825,18 @@ function tickFrame(nowMs) {
         body: JSON.stringify({
           type: 'OVERWORLD_STATE',
           overworld: ow,
-          progression: { difficulty: document.getElementById('encDiffSelect').value, badges: 0 },
-          partySummary: state.localParty.length ? state.localParty : [{ species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }]
+          progression: { difficulty: state.gameDifficulty, badges: state.gameBadges },
+          partySummary: state.localParty.map(m => ({
+            slot: m.slot, pid: m.pid, species: m.species, speciesName: m.speciesName,
+            level: m.level, hp: m.hp, maxHp: m.maxHp, isEgg: m.isEgg
+          }))
         })
       }).catch(() => {}).finally(() => { syncInFlight = false; });
     }
   }
 
-  if (frameCounter % 60 === 0 && state.core._savUpdateChangeFlag() === 1) {
-    const sz = state.core._savGetSize();
-    const ptr = state.core._savGetPointer(0) >>> 0;
-    const copy = heap.slice(ptr, ptr + sz);
-    fetch('/api/save', { method: 'POST', body: copy }).then(r => r.json()).then(d => {
-      if (d.ok) {
-        document.getElementById('saveStatusText').textContent = `Đã tự lưu Save lúc ${new Date().toLocaleTimeString()} (SHA: ${d.sha256.slice(0, 8)}).`;
-      }
-    }).catch(() => {});
-  }
+  noteGameSaveChanges(nowMs);
+  if (gameSaveDirty && nowMs >= gameSaveWriteAt) flushGameSave();
 }
 requestAnimationFrame(tickFrame);
 
@@ -1581,7 +1845,7 @@ async function initNetworkFeed() {
   try {
     const infoRes = await fetch('/api/network-info');
     const info = await infoRes.json();
-    state.zoneNames = info.zoneNames || {};
+    state.zoneNames = { ...ZONE_NAMES_STATIC, ...(info.zoneNames || {}) };
     document.getElementById('playerNameInput').value = info.profileId === 'player2' ? 'Nova' : (info.profileId === 'player3' ? 'Hugh' : 'Kai');
     renderLanRooms(info.lanRooms || []);
   } catch {}
@@ -1725,12 +1989,261 @@ function updateRoomRoster(room) {
   }
 }
 
+// ================= REAL IN-GAME ENCOUNTER INTERCEPTION & LIVE 3D DS BATTLE RAM CO-OP =================
+const encModalBackdrop = document.getElementById('encounterModalBackdrop');
+const coopTeamBackdrop = document.getElementById('coopTeamBackdrop');
+const coopBattleLiveBar = document.getElementById('coopBattleLiveBar');
+const chkAutoCoopPrompt = document.getElementById('chkAutoCoopPrompt');
+if (chkAutoCoopPrompt) {
+  chkAutoCoopPrompt.addEventListener('change', (e) => {
+    state.autoCoopPrompt = e.target.checked;
+  });
+}
+
+function openEncounterChoiceModal(btlInfo) {
+  triggerHaptic('medium');
+  const isWild = btlInfo.kind === 'wild';
+  const mapName = state.localOverworld?.placeName || 'Unova';
+  document.getElementById('encModalBadge').textContent = isWild
+    ? '🌿 GẶP POKÉMON HOANG DÃ'
+    : '⚔️ CHUẨN BỊ ĐẤU NPC TRAINER';
+  document.getElementById('encModalTitle').textContent = isWild
+    ? (btlInfo.enemySummary || 'Pokémon Hoang Dã')
+    : `${btlInfo.trainerName || 'NPC Trainer'} (${btlInfo.enemySummary})`;
+  document.getElementById('encModalMeta').textContent =
+    `Bản đồ: ${mapName} · Độ khó game: ${state.gameDifficulty}`;
+
+  const sameZonePeers = [...state.peersMap.values()].filter(
+    p => p.overworld?.valid && p.overworld.zoneId === state.localOverworld?.zoneId
+  );
+  const otherZonePeers = [...state.peersMap.values()].filter(
+    p => !p.overworld?.valid || p.overworld.zoneId !== state.localOverworld?.zoneId
+  );
+  const peersBox = document.getElementById('encModalPeers');
+  const coopBtn = document.getElementById('btnEncCoop');
+
+  if (sameZonePeers.length > 0) {
+    peersBox.innerHTML = `Đồng đội cùng bản đồ: <strong>${sameZonePeers.map(p => p.name).join(', ')}</strong>` +
+      (otherZonePeers.length ? `<br/><small style="color:#94a3b8;">Khác bản đồ: ${otherZonePeers.map(p => `${p.name} (${p.overworld?.placeName || '?'})`).join(', ')}</small>` : '');
+    coopBtn.disabled = false;
+    coopBtn.style.opacity = '1';
+  } else {
+    peersBox.innerHTML = `<span style="color:#fbbf24;">Chưa có đồng đội nào đứng cùng bản đồ (${mapName}).</span>` +
+      (otherZonePeers.length ? `<br/><small style="color:#94a3b8;">Bạn bè đang ở: ${otherZonePeers.map(p => `${p.name} (${p.overworld?.placeName || '?'})`).join(', ')}</small>` : '');
+    coopBtn.disabled = true;
+    coopBtn.style.opacity = '0.45';
+  }
+
+  document.getElementById('encModalActions').classList.remove('hidden');
+  document.getElementById('encModalWaitBox').classList.add('hidden');
+  encModalBackdrop.classList.remove('hidden');
+}
+
+function resumeIntoSoloBattle() {
+  encModalBackdrop.classList.add('hidden');
+  coopTeamBackdrop.classList.add('hidden');
+  state.pendingEncounter = null;
+  state.encounterPaused = false;
+  lastRafTime = 0;
+  frameAccumMs = 0;
+}
+
+document.getElementById('btnEncSolo').addEventListener('click', () => {
+  triggerHaptic('light');
+  resumeIntoSoloBattle();
+});
+
+document.getElementById('btnEncCoop').addEventListener('click', () => {
+  if (!state.pendingEncounter) return resumeIntoSoloBattle();
+  triggerHaptic('medium');
+  document.getElementById('encModalActions').classList.add('hidden');
+  document.getElementById('encModalWaitBox').classList.remove('hidden');
+  document.getElementById('encModalWaitText').textContent = 'Đang gửi lời mời tới đồng đội cùng bản đồ...';
+  const btl = state.pendingEncounter;
+  sendP2p({
+    type: 'BATTLE_INVITE_REQUEST',
+    encounter: {
+      kind: btl.kind,
+      trainerId: btl.trainerId || 0,
+      trainerName: btl.trainerName || '',
+      enemySummary: btl.enemySummary || '',
+      difficulty: state.gameDifficulty,
+      zoneId: state.localOverworld?.zoneId || 0,
+      placeName: state.localOverworld?.placeName || '',
+      wildCount: btl.enemyParty?.length || 1,
+      requiresEqualProgression: false
+    }
+  });
+});
+
+document.getElementById('btnEncCancelToSolo').addEventListener('click', () => {
+  triggerHaptic('light');
+  sendP2p({ type: 'BATTLE_INVITE_CANCEL' }).catch(() => {});
+  resumeIntoSoloBattle();
+});
+
+function buildPatchedDuplicateEnemy(origRaw220, saltXor) {
+  const copy = new Uint8Array(origRaw220);
+  const tmpDv = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+  const mon = readFullPartyMon(tmpDv, 0);
+  if (!mon) return copy;
+  mon.pid = ((mon.pid ^ saltXor) >>> 0) || 0x13572468;
+  writeFullPartyMon(tmpDv, 0, mon);
+  return copy;
+}
+
+function injectCoopTeamIntoLiveBattle(msg) {
+  if (!state.core || !state.romLoaded) return false;
+  const heap = state.core.HEAPU8;
+  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  const savePartyOff = locateSavePartyOff(dv);
+  const btl = state.pendingEncounter || scanLiveBtlSetup(heap, dv);
+  if (savePartyOff === null || !btl) return false;
+
+  // 1. Snapshot original SaveBlock party (so teammate Pokémon are 100% stripped after battle!)
+  const origCount = Math.min(6, Math.max(0, dv.getUint32(savePartyOff + 4, true)));
+  const origRawSlots = [];
+  const ownPids = new Set();
+  for (let i = 0; i < origCount; i++) {
+    const off = savePartyOff + 8 + i * 220;
+    const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
+    const pid = dv.getUint32(off, true) >>> 0;
+    origRawSlots.push({ pid, raw });
+    ownPids.add(pid);
+  }
+
+  // 2. Interleave participant chosen teams so Turn 1 sends out each player's Lead Pokémon side-by-side!
+  const rosterEntries = Object.entries(msg.roster || {})
+    .map(([pid, info]) => ({ playerId: pid, fieldPosition: info.fieldPosition ?? 0, party: info.party || [], name: info.name || pid }))
+    .sort((a, b) => a.fieldPosition - b.fieldPosition);
+
+  const mergedRaw = [];
+  const teammatePids = new Set();
+  const leadNames = [];
+  const maxLen = Math.max(0, ...rosterEntries.map(r => r.party.length));
+  for (let round = 0; round < maxLen && mergedRaw.length < 6; round++) {
+    for (const r of rosterEntries) {
+      if (mergedRaw.length >= 6) break;
+      const mon = r.party[round];
+      if (!mon?.rawEncryptedBase64) continue;
+      const bytes = base64ToBytes(mon.rawEncryptedBase64);
+      if (bytes.length < 220) continue;
+      const mDv = new DataView(bytes.buffer, bytes.byteOffset, 220);
+      const monPid = mDv.getUint32(0, true) >>> 0;
+      if (r.playerId !== state.myPlayerId) teammatePids.add(monPid);
+      if (round === 0) leadNames.push(`${mon.speciesName || 'Pokémon'} (${r.name})`);
+      mergedRaw.push(bytes.subarray(0, 220));
+    }
+  }
+  if (mergedRaw.length < 2) return false;
+
+  // 3. Write merged Co-op team directly into BtlSetup->party[0] AND SaveBlock PokeParty!
+  for (let i = 0; i < mergedRaw.length; i++) {
+    heap.set(mergedRaw[i], state.mainMemPtr + btl.party0Off + 8 + i * 220);
+    heap.set(mergedRaw[i], state.mainMemPtr + savePartyOff + 8 + i * 220);
+  }
+  dv.setUint32(btl.party0Off + 4, mergedRaw.length, true);
+  dv.setUint32(savePartyOff + 4, mergedRaw.length, true);
+
+  // 4. Upgrade Battle Style to Double (2P) or Triple (3P) and ensure enemy side has enough slots!
+  const targetStyle = msg.mode === 'TRIPLE_3P' ? 2 : 1; // 1 = Double, 2 = Triple
+  const neededFoes = targetStyle === 2 ? 3 : 2;
+  const curFoeCount = dv.getUint32(btl.party1Off + 4, true);
+  if (curFoeCount >= 1 && curFoeCount < neededFoes) {
+    const baseFoe = heap.slice(state.mainMemPtr + btl.party1Off + 8, state.mainMemPtr + btl.party1Off + 8 + 220);
+    for (let f = curFoeCount; f < neededFoes; f++) {
+      const extraFoe = buildPatchedDuplicateEnemy(baseFoe, (0x13572468 * (f + 1)) >>> 0);
+      heap.set(extraFoe, state.mainMemPtr + btl.party1Off + 8 + f * 220);
+    }
+    dv.setUint32(btl.party1Off + 4, neededFoes, true);
+  }
+  dv.setUint32(btl.btlSetupOff + 0x04, targetStyle, true);
+
+  state.coopBattleBackup = {
+    battleId: msg.battleId,
+    savePartyOff,
+    origRawSlots,
+    ownPids,
+    teammatePids
+  };
+
+  document.getElementById('coopBattleLiveText').textContent =
+    `🤝 Co-op ${targetStyle === 2 ? '3P Triple' : '2P Double'} · ${leadNames.join(' + ')}`;
+  coopBattleLiveBar.classList.remove('hidden');
+  return true;
+}
+
+function restorePartyAfterCoopBattle() {
+  const bk = state.coopBattleBackup;
+  if (!bk || !state.core) return;
+  state.coopBattleBackup = null;
+  coopBattleLiveBar.classList.add('hidden');
+
+  const heap = state.core.HEAPU8;
+  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  const postCount = Math.min(6, Math.max(0, dv.getUint32(bk.savePartyOff + 4, true)));
+  const updatedByPid = new Map();
+  const newlyCaught = [];
+
+  for (let i = 0; i < postCount; i++) {
+    const off = bk.savePartyOff + 8 + i * 220;
+    const pid = dv.getUint32(off, true) >>> 0;
+    const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
+    if (bk.teammatePids.has(pid)) continue; // Strip teammate's Pokémon!
+    if (bk.ownPids.has(pid)) {
+      updatedByPid.set(pid, raw); // Preserve real post-battle HP/PP/EXP/Level/Status!
+    } else if (pid !== 0) {
+      newlyCaught.push(raw); // Keep any Wild Pokémon you caught!
+    }
+  }
+
+  // Rebuild pure independent party: your original Pokémon (updated from battle or bench) + newly caught Wild Pokémon!
+  const restored = [];
+  for (const orig of bk.origRawSlots) {
+    restored.push(updatedByPid.get(orig.pid) || orig.raw);
+  }
+  for (const caught of newlyCaught) {
+    if (restored.length < 6) restored.push(caught);
+  }
+
+  const zeroMon = new Uint8Array(220);
+  for (let i = 0; i < 6; i++) {
+    const dst = state.mainMemPtr + bk.savePartyOff + 8 + i * 220;
+    heap.set(i < restored.length ? restored[i] : zeroMon, dst);
+  }
+  dv.setUint32(bk.savePartyOff + 4, restored.length, true);
+
+  state.inCoopLockstep = false;
+  const finishedBattleId = bk.battleId;
+  state.activeBattle = null;
+  pollBw2Ram(true);
+  noteGameSaveChanges(performance.now());
+  if (finishedBattleId) {
+    sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: finishedBattleId, outcome: 'WIN' }).catch(() => {});
+  }
+}
+
+document.getElementById('btnEndCoopSyncEarly').addEventListener('click', () => {
+  if (state.coopBattleBackup) {
+    restorePartyAfterCoopBattle();
+  } else {
+    coopBattleLiveBar.classList.add('hidden');
+    state.inCoopLockstep = false;
+    state.activeBattle = null;
+  }
+});
+
 function showInviteBannerEverywhere(msg) {
   triggerHaptic('medium');
+  const enc = msg.encounter || {};
+  const label = enc.kind === 'wild'
+    ? `🌿 Pokémon hoang dã (${enc.enemySummary || 'Wild'})`
+    : `⚔️ ${enc.trainerName || 'NPC Trainer'} (${enc.enemySummary || 'Trainer'})`;
+  const mapTxt = enc.placeName ? ` tại <strong>${enc.placeName}</strong>` : '';
   const html = `
-    <div style="margin-bottom:8px;"><strong>${msg.fromName}</strong> mời đánh Co-op (${msg.encounter?.kind === 'wild' ? 'Wild Pokémon' : 'Trainer'} · <strong>${msg.difficulty}</strong>)</div>
+    <div style="margin-bottom:8px;"><strong>${msg.fromName}</strong> mời đánh Co-op ${label}${mapTxt} · Độ khó game: <strong>${msg.difficulty || 'Normal'}</strong></div>
     <div class="row-gap">
-      <button class="btn-primary js-acc-inv" type="button">Đồng ý</button>
+      <button class="btn-accent js-acc-inv" type="button">Đồng ý tham gia</button>
       <button class="btn-danger js-dec-inv" type="button">Từ chối</button>
     </div>
   `;
@@ -1745,7 +2258,6 @@ function showInviteBannerEverywhere(msg) {
     box.classList.add('hidden');
     toast.classList.add('hidden');
     sendP2p({ type: 'BATTLE_INVITE_RESPONSE', inviteId: msg.inviteId, decision });
-    if (decision === 'accept') openSheet('tabCoop');
   };
   for (const b of document.querySelectorAll('.js-acc-inv')) b.onclick = () => respond('accept');
   for (const b of document.querySelectorAll('.js-dec-inv')) b.onclick = () => respond('decline');
@@ -1758,43 +2270,60 @@ function handleP2pMessage(type, msg) {
     state.peersMap.set(msg.playerId, { playerId: msg.playerId, slot: msg.slot, name: msg.name, overworld: msg.overworld });
   } else if (type === 'BATTLE_INVITE_INCOMING') {
     showInviteBannerEverywhere(msg);
+  } else if (type === 'BATTLE_INVITE_EXPIRED') {
+    document.getElementById('incomingInviteBox').classList.add('hidden');
+    document.getElementById('floatingInviteToast').classList.add('hidden');
+  } else if (type === 'BATTLE_INVITE_NONE_ELIGIBLE' || type === 'BATTLE_INVITE_ALL_DECLINED') {
+    document.getElementById('encModalWaitText').textContent =
+      type === 'BATTLE_INVITE_NONE_ELIGIBLE'
+        ? 'Chưa có đồng đội nào đứng cùng bản đồ để tham gia — chuyển sang Đánh 1 Mình!'
+        : 'Đồng đội đã từ chối lời mời — chuyển sang Đánh 1 Mình!';
+    setTimeout(() => {
+      if (state.encounterPaused && !state.activeBattle) resumeIntoSoloBattle();
+    }, 1300);
   } else if (type === 'BATTLE_PREPARE_TEAM') {
     state.activeBattle = msg;
     state.inCoopLockstep = true;
+    state.encounterPaused = true;
+    resetAudioBuffer();
+    closeSheet();
+    encModalBackdrop.classList.add('hidden');
     document.getElementById('floatingInviteToast').classList.add('hidden');
-    document.getElementById('initiateBattleBox').classList.add('hidden');
-    document.getElementById('teamSelectBox').classList.remove('hidden');
+    document.getElementById('incomingInviteBox').classList.add('hidden');
     document.getElementById('teamSelectHeader').textContent =
-      `${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (2 con/người)' : 'Double 2 Người (3 con/người)'} · ${msg.difficulty}`;
-    renderPartyCheckboxes(msg.maxSlotsPerPlayer);
-    openSheet('tabCoop');
+      `${msg.mode === 'TRIPLE_3P' ? 'Triple 3 Người (Chọn tối đa 2 con)' : 'Double 2 Người (Chọn tối đa 3 con)'} · ${msg.difficulty || state.gameDifficulty}`;
+    document.getElementById('peerTeamStatus').textContent = 'Hãy chọn Pokémon rồi bấm Sẵn Sàng Vào Trận.';
+    pollBw2Ram(true);
+    renderPartyCheckboxes(msg.maxSlotsPerPlayer || 3);
+    coopTeamBackdrop.classList.remove('hidden');
   } else if (type === 'BATTLE_TEAM_STATUS') {
     document.getElementById('peerTeamStatus').textContent =
-      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `Sẵn sàng (${s.count} con)` : 'Đang chọn...'}`).join(' | ');
+      msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✓ Sẵn sàng (${s.count} con)` : 'Đang chọn...'}`).join(' · ');
   } else if (type === 'BATTLE_LOAD_STAGE') {
-    document.getElementById('teamSelectBox').classList.add('hidden');
+    coopTeamBackdrop.classList.add('hidden');
+    if (state.pendingEncounter) {
+      injectCoopTeamIntoLiveBattle(msg);
+      state.pendingEncounter = null;
+    } else {
+      const names = Object.values(msg.roster || {}).map(r => `${r.name}: ${(r.party || []).map(p => p.speciesName).join(', ')}`).join(' | ');
+      document.getElementById('coopBattleLiveText').textContent = `🤝 Đã gửi đội hỗ trợ Co-op (${names})`;
+      coopBattleLiveBar.classList.remove('hidden');
+    }
+    state.encounterPaused = false;
+    lastRafTime = 0;
+    frameAccumMs = 0;
     sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false });
-  } else if (type === 'BATTLE_START_TURN') {
-    document.getElementById('activeTurnBox').classList.remove('hidden');
-    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.turn}`;
-    document.getElementById('turnResolutionLog').innerHTML = '';
-  } else if (type === 'BATTLE_TURN_RESOLVED') {
-    state.activeBattle.turn = msg.nextTurn;
-    document.getElementById('turnHeaderText').textContent = `Trận ${msg.battleId} · Lượt ${msg.nextTurn}`;
-    const log = document.getElementById('turnResolutionLog');
-    const capText = msg.captureOutcome
-      ? (msg.captureOutcome.caught ? `${msg.captureOutcome.catcherPlayerId} bắt trúng!` : `${msg.captureOutcome.catcherPlayerId} trượt!`)
-      : '';
-    log.innerHTML += `<div>[L${msg.turn}] ${msg.actions.map(a => `${a.playerId}:${a.command.action}${a.cancelledReason ? '(hoàn bóng)' : ''}`).join(', ')} ${capText}</div>`;
   } else if (type === 'BATTLE_FINAL_RESULT') {
     state.inCoopLockstep = false;
-    document.getElementById('activeTurnBox').classList.add('hidden');
+    state.activeBattle = null;
+    coopBattleLiveBar.classList.add('hidden');
     commitBattleResultToIndependentSave(msg.battleId, msg.perPlayerReceipts?.[state.myPlayerId]);
   } else if (type === 'BATTLE_SAFE_ABORT') {
     state.inCoopLockstep = false;
     state.activeBattle = null;
-    document.getElementById('teamSelectBox').classList.add('hidden');
-    document.getElementById('activeTurnBox').classList.add('hidden');
+    coopTeamBackdrop.classList.add('hidden');
+    if (state.coopBattleBackup) restorePartyAfterCoopBattle();
+    resumeIntoSoloBattle();
     alert(`Trận Co-op đã hủy an toàn (${msg.code}): ${msg.message}`);
   }
 }
@@ -1807,100 +2336,57 @@ function sendP2p(payload) {
   });
 }
 
-document.getElementById('btnTriggerCoopBattle').addEventListener('click', () => {
-  document.getElementById('initiateBattleBox').classList.toggle('hidden');
-});
-document.getElementById('btnCancelInitiate').addEventListener('click', () => {
-  document.getElementById('initiateBattleBox').classList.add('hidden');
-});
-document.getElementById('btnPlaySoloNow').addEventListener('click', () => {
-  document.getElementById('initiateBattleBox').classList.add('hidden');
-  closeSheet();
-});
-document.getElementById('btnSendCoopInvite').addEventListener('click', () => {
-  sendP2p({
-    type: 'BATTLE_INVITE_REQUEST',
-    encounter: {
-      kind: document.getElementById('encKindSelect').value,
-      difficulty: document.getElementById('encDiffSelect').value,
-      wildCount: 1,
-      requiresEqualProgression: false
-    }
-  });
-});
-
 function renderPartyCheckboxes(maxSlots) {
-  const party = state.localParty.length
-    ? state.localParty
-    : [{ slot: 0, species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }];
+  const party = state.localParty;
   const wrap = document.getElementById('myPartyCheckboxes');
+  if (!party.length) {
+    wrap.innerHTML = '<div class="muted">Chưa đọc được Pokémon từ RAM (hãy vào bản đồ game và có ít nhất 1 Pokémon trước).</div>';
+    return;
+  }
   wrap.innerHTML = party.map((m, idx) => `
-    <label style="display:flex;align-items:center;gap:8px;">
-      <input type="checkbox" class="mon-chk" data-idx="${idx}" ${idx < maxSlots && m.hp > 0 && !m.isEgg ? 'checked' : ''} ${m.hp <= 0 || m.isEgg ? 'disabled' : ''} />
-      <span>#${idx + 1} <strong>${m.speciesName}</strong> Lv.${m.level} (HP ${m.hp}/${m.maxHp})</span>
+    <label class="party-pick-row">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <input type="checkbox" class="mon-chk" data-idx="${idx}" ${idx < maxSlots && m.hp > 0 && !m.isEgg ? 'checked' : ''} ${m.hp <= 0 || m.isEgg ? 'disabled' : ''} />
+        <span><strong>${m.nickname || m.speciesName}</strong> <small style="color:#94a3b8;">Lv.${m.level}</small></span>
+      </div>
+      <span style="font-size:11.5px;color:${m.hp > 0 ? '#6ee7b7' : '#f87171'};">HP ${m.hp}/${m.maxHp}</span>
     </label>
   `).join('');
   wrap.onchange = () => {
+    const chks = [...wrap.querySelectorAll('.mon-chk:checked')];
+    if (chks.length > maxSlots) {
+      chks[chks.length - 1].checked = false;
+    }
     const chosen = collectChosenParty(party, maxSlots);
-    if (chosen.length >= 1) {
+    if (chosen.length >= 1 && state.activeBattle) {
       sendP2p({ type: 'BATTLE_TEAM_SELECT', battleId: state.activeBattle.battleId, selectedParty: chosen, ready: false, modifiedAfterReady: true });
     }
   };
 }
 
 function collectChosenParty(party, maxSlots) {
-  const chks = [...document.querySelectorAll('.mon-chk:checked')].slice(0, maxSlots);
+  const chks = [...document.querySelectorAll('#myPartyCheckboxes .mon-chk:checked')].slice(0, maxSlots);
   return chks.map(c => party[Number(c.dataset.idx)]).filter(Boolean);
 }
 
+document.getElementById('btnAbortTeamSelect').addEventListener('click', () => {
+  coopTeamBackdrop.classList.add('hidden');
+  state.inCoopLockstep = false;
+  state.activeBattle = null;
+  resumeIntoSoloBattle();
+});
+
 document.getElementById('btnConfirmTeamReady').addEventListener('click', () => {
-  const party = state.localParty.length
-    ? state.localParty
-    : [{ slot: 0, species: 501, speciesName: 'Oshawott', level: 6, hp: 22, maxHp: 22, isEgg: false }];
+  if (!state.activeBattle) return;
+  const chosen = collectChosenParty(state.localParty, state.activeBattle?.maxSlotsPerPlayer || 3);
+  if (!chosen.length) return alert('Hãy chọn ít nhất 1 Pokémon còn máu để tham chiến!');
+  triggerHaptic('medium');
+  document.getElementById('peerTeamStatus').textContent = '✓ Bạn đã sẵn sàng — đang chờ đồng đội...';
   sendP2p({
     type: 'BATTLE_TEAM_SELECT',
     battleId: state.activeBattle.battleId,
-    selectedParty: collectChosenParty(party, state.activeBattle?.maxSlotsPerPlayer || 3),
+    selectedParty: chosen,
     ready: true
-  });
-});
-
-for (const btn of document.querySelectorAll('.cmd-btn')) {
-  btn.addEventListener('click', () => {
-    if (!state.activeBattle) return;
-    sendP2p({
-      type: 'BATTLE_TURN_COMMAND',
-      battleId: state.activeBattle.battleId,
-      turn: state.activeBattle.turn || 1,
-      command: { action: btn.dataset.act, targetSlot: 0 }
-    });
-  });
-}
-
-document.getElementById('btnThrowWildBall').addEventListener('click', () => {
-  if (!state.activeBattle) return;
-  sendP2p({
-    type: 'BATTLE_TURN_COMMAND',
-    battleId: state.activeBattle.battleId,
-    turn: state.activeBattle.turn || 1,
-    command: {
-      action: 'BALL',
-      ballItemId: 4,
-      ballCountAvailable: 5,
-      targetWildSlot: 0,
-      catchThreshold: 0xFFFF,
-      targetPokemonSnapshot: { species: 506, speciesName: 'Lillipup', level: 4 }
-    }
-  });
-});
-
-document.getElementById('btnFinishWin').addEventListener('click', () => {
-  if (!state.activeBattle) return;
-  sendP2p({
-    type: 'BATTLE_TURN_COMMAND',
-    battleId: state.activeBattle.battleId,
-    turn: state.activeBattle.turn || 1,
-    command: { action: 'MOVE_1', finishBattleOutcome: 'WIN' }
   });
 });
 
@@ -1929,12 +2415,21 @@ async function commitBattleResultToIndependentSave(battleId, receipt) {
   }
 }
 
+function refreshAudioAfterVisibilityChange() {
+  resetAudioBuffer();
+  lastRafTime = 0;
+  frameAccumMs = 0;
+  if (audioCtx) ensureAudioRunning();
+}
+
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden && !state.loadingBusy) finishGameSave();
+  refreshAudioAfterVisibilityChange();
   sendP2p({ type: 'APP_STATE', inBackground: document.hidden }).catch(() => {});
 });
 window.__onAppLifecycle = (st) => {
-  if (st === 'foreground' && audioEnabled && audioCtx?.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
-  }
-  sendP2p({ type: 'APP_STATE', inBackground: st === 'background' }).catch(() => {});
+  appInBackground = st === 'background';
+  if (appInBackground && !state.loadingBusy) finishGameSave();
+  refreshAudioAfterVisibilityChange();
+  sendP2p({ type: 'APP_STATE', inBackground: appInBackground }).catch(() => {});
 };

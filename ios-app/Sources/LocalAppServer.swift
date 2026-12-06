@@ -446,20 +446,53 @@ final class LocalAppServer {
         let fileSize = Int(fSizeU64)
         var bootSize = fileSize
 
-        // Trim unused trailing 0xFF padding beyond NDS header totalUsedRomSize (0x80) to save ~38 MB iOS RAM & load faster!
+        // Scan backwards from EOF in 64 KiB blocks so we NEVER slice off custom Boundless engine tables
+        // (such as 0x1DB03000..0x1DB6C0F7) that live past hdr[0x80]!
         if let h = try? FileHandle(forReadingFrom: serveUrl) {
             let hdr = h.readData(ofLength: 512)
-            try? h.close()
+            var minKeep = 8 * 1024 * 1024
             if hdr.count >= 0x84 {
                 let b0 = UInt32(hdr[0x80])
                 let b1 = UInt32(hdr[0x81]) << 8
                 let b2 = UInt32(hdr[0x82]) << 16
                 let b3 = UInt32(hdr[0x83]) << 24
-                let used = b0 | b1 | b2 | b3
-                let aligned = ((Int(used) + 65535) / 65536) * 65536
-                if aligned >= 8 * 1024 * 1024 && aligned < fileSize {
-                    bootSize = aligned
+                let used = Int(b0 | b1 | b2 | b3)
+                if used > minKeep && used <= fileSize {
+                    minKeep = used
                 }
+            }
+            var lastNonFFEnd = minKeep
+            var pos = fileSize
+            let step = 65536
+            while pos > minKeep {
+                let readStart = max(minKeep, pos - step)
+                let len = pos - readStart
+                try? h.seek(toOffset: UInt64(readStart))
+                let chunk = h.readData(ofLength: len)
+                var hit = -1
+                if !chunk.isEmpty {
+                    chunk.withUnsafeBytes { raw in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        var idx = raw.count - 1
+                        while idx >= 0 {
+                            if ptr[idx] != 0xFF {
+                                hit = idx
+                                break
+                            }
+                            idx -= 1
+                        }
+                    }
+                }
+                if hit >= 0 {
+                    lastNonFFEnd = readStart + hit + 1
+                    break
+                }
+                pos = readStart
+            }
+            try? h.close()
+            let aligned = min(fileSize, ((lastNonFFEnd + 0x100000 + 65535) / 65536) * 65536)
+            if aligned >= 8 * 1024 * 1024 && aligned <= fileSize {
+                bootSize = aligned
             }
         }
 

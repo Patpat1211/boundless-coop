@@ -92,6 +92,45 @@
     <!-- ==================== FLOATING CO-OP INVITE TOAST ==================== -->
     <div id="floatingInviteToast" class="floating-toast hidden"></div>
 
+    <!-- ==================== IN-GAME ENCOUNTER INTERCEPT MODAL (WILD / NPC) ==================== -->
+    <div id="encounterModalBackdrop" class="enc-modal-backdrop hidden">
+      <div class="enc-modal-card" id="encounterModalCard">
+        <div class="enc-modal-badge" id="encModalBadge">⚔️ PHÁT HIỆN TRẬN ĐẤU</div>
+        <h3 class="enc-modal-title" id="encModalTitle">Chuẩn bị vào trận...</h3>
+        <p class="enc-modal-meta" id="encModalMeta">Bản đồ · Độ khó trong game</p>
+        <div class="enc-modal-peers" id="encModalPeers"></div>
+        <div class="enc-modal-actions" id="encModalActions">
+          <button id="btnEncSolo" class="btn-outline" type="button">Đánh 1 Mình (Solo)</button>
+          <button id="btnEncCoop" class="btn-accent" type="button">Mời Đánh Co-op</button>
+        </div>
+        <div class="enc-modal-wait hidden" id="encModalWaitBox">
+          <div class="enc-wait-text" id="encModalWaitText">Đang gửi lời mời tới đồng đội cùng bản đồ...</div>
+          <button id="btnEncCancelToSolo" class="btn-outline full-w" type="button">Hủy mời &amp; Đánh 1 Mình</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== CO-OP TEAM PICKER MODAL (LIVE DS PARTY) ==================== -->
+    <div id="coopTeamBackdrop" class="enc-modal-backdrop hidden">
+      <div class="enc-modal-card">
+        <div class="enc-modal-badge">🤝 GHÉP ĐỘI CO-OP TRỰC TIẾP VÀO GAME</div>
+        <h3 class="enc-modal-title" id="teamSelectHeader">Chọn Pokémon tham chiến</h3>
+        <p class="enc-modal-meta" id="teamSelectSub">Pokémon đã chọn sẽ xuất hiện cùng đồng đội trong trận 3D và tự hoàn trả về Save riêng sau trận.</p>
+        <div id="myPartyCheckboxes" class="party-picker"></div>
+        <div id="peerTeamStatus" class="tiny-status"></div>
+        <div class="enc-modal-actions" style="margin-top:12px;">
+          <button id="btnAbortTeamSelect" class="btn-outline" type="button">Hủy</button>
+          <button id="btnConfirmTeamReady" class="btn-primary" type="button">Sẵn Sàng Vào Trận</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== ACTIVE CO-OP BATTLE TOP HUD PILL ==================== -->
+    <div id="coopBattleLiveBar" class="coop-live-bar hidden">
+      <span id="coopBattleLiveText">🤝 Đang đấu Co-op trong game</span>
+      <button id="btnEndCoopSyncEarly" class="coop-live-end-btn" type="button">Kết thúc Co-op</button>
+    </div>
+
     <!-- ==================== ADAPTIVE PORTRAIT & LANDSCAPE NINTENDO DS STAGE ==================== -->
     <main class="ds-console" id="consoleStage">
       <!-- Dual DS Display Bezel -->
@@ -291,8 +330,8 @@
           <div class="panel-card">
             <h3>Âm Lượng, Tốc Độ &amp; Giờ Ngày/Đêm (RTC)</h3>
             <div class="slider-stack" style="margin-bottom:10px;">
-              <label>Âm lượng nhạc game: <strong id="lblAudioGain">180%</strong>
-                <input type="range" id="rngAudioGain" min="0" max="260" value="180" />
+              <label>Âm lượng nhạc game: <strong id="lblAudioGain">100%</strong>
+                <input type="range" id="rngAudioGain" min="0" max="100" value="100" />
               </label>
             </div>
             <div class="form-grid">
@@ -394,63 +433,28 @@
               <div class="endpoints-box" id="hostEndpointsBox"></div>
               <div class="sub-hdr">Thành viên (<span id="memberCount">1</span>/3):</div>
               <ul id="roomMembersList" class="member-list"></ul>
+              <div class="toggle-list" style="margin-top:8px;">
+                <label class="switch-row">
+                  <span>Tự động hỏi Đánh 1 Mình / Mời Co-op khi gặp Quái &amp; NPC</span>
+                  <input type="checkbox" id="chkAutoCoopPrompt" checked />
+                </label>
+              </div>
               <div class="row-gap" style="margin-top:10px;">
-                <button id="btnTriggerCoopBattle" class="btn-accent" type="button">Mời Đánh Co-op</button>
-                <button id="btnLeaveRoom" class="btn-danger" type="button">Rời Phòng</button>
+                <button id="btnLeaveRoom" class="btn-danger full-w" type="button">Rời Phòng</button>
               </div>
             </div>
           </div>
 
           <div class="panel-card" id="battleCard">
-            <h3>Điều Phối Trận Co-op (2P Double / 3P Triple)</h3>
+            <div class="card-title-row">
+              <h3>Trạng Thái Co-op Trong Game</h3>
+              <span class="badge-subtle" id="gameDiffBadge">Độ khó game: Normal</span>
+            </div>
             <div id="battleIdleHint" class="muted">
-              2 người ghép đội <strong>3 + 3</strong>, 3 người ghép đội <strong>2 + 2 + 2</strong>, giữ nguyên Save độc lập.
+              Khi đang trong phòng Co-op, hễ gặp <strong>Pokémon hoang dã</strong> hoặc chuẩn bị đấu <strong>NPC Trainer</strong> trong game, màn hình sẽ tự tạm dừng và hỏi bạn chọn <strong>Đánh 1 Mình</strong> hoặc <strong>Mời Bạn Đánh Co-op</strong> (2P ghép <strong>3+3</strong> Double · 3P ghép <strong>2+2+2</strong> Triple). Độ khó luôn lấy tự động theo thiết lập trong game.
             </div>
+            <div class="tiny-status" id="livePartyPreview">Đội hình hiện tại: Chưa vào bản đồ game.</div>
             <div id="incomingInviteBox" class="alert-box hidden"></div>
-
-            <div id="initiateBattleBox" class="sub-box hidden">
-              <div class="form-grid">
-                <label>Loại trận
-                  <select id="encKindSelect">
-                    <option value="trainer">Đấu Trainer / Gym / Boss</option>
-                    <option value="wild">Pokémon Hoang Dã</option>
-                  </select>
-                </label>
-                <label>Độ khó
-                  <select id="encDiffSelect">
-                    <option value="Easy">Easy Mode</option>
-                    <option value="Normal" selected>Normal Mode</option>
-                    <option value="Challenge">Challenge Mode</option>
-                  </select>
-                </label>
-              </div>
-              <div class="row-gap" style="margin-top:10px;">
-                <button id="btnPlaySoloNow" class="btn-outline" type="button">Đánh Solo</button>
-                <button id="btnSendCoopInvite" class="btn-primary" type="button">Gửi Lời Mời</button>
-                <button id="btnCancelInitiate" class="btn-outline" type="button">Đóng</button>
-              </div>
-            </div>
-
-            <div id="teamSelectBox" class="sub-box hidden">
-              <div class="sub-hdr" id="teamSelectHeader">Chọn Pokémon tham chiến:</div>
-              <div id="myPartyCheckboxes" class="party-picker"></div>
-              <div id="peerTeamStatus" class="tiny-status"></div>
-              <div class="row-gap" style="margin-top:10px;">
-                <button id="btnConfirmTeamReady" class="btn-primary full-w" type="button">Sẵn Sàng Vào Trận</button>
-              </div>
-            </div>
-
-            <div id="activeTurnBox" class="sub-box hidden">
-              <div class="sub-hdr" id="turnHeaderText">Lượt 1</div>
-              <div class="row-gap">
-                <button class="btn-outline cmd-btn" data-act="MOVE_1" type="button">Chiêu 1</button>
-                <button class="btn-outline cmd-btn" data-act="MOVE_2" type="button">Chiêu 2</button>
-                <button class="btn-outline cmd-btn" data-act="SWITCH" type="button">Đổi Pokémon</button>
-                <button class="btn-accent" id="btnThrowWildBall" type="button">Ném Poké Ball</button>
-                <button class="btn-primary" id="btnFinishWin" type="button">Chốt Thắng &amp; Lưu</button>
-              </div>
-              <div id="turnResolutionLog" class="turn-log"></div>
-            </div>
           </div>
         </div>
 

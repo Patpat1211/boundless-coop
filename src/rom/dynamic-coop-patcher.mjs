@@ -203,7 +203,32 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
   fs.copyFileSync(srcRomPath, tmpDest);
   const outFd = fs.openSync(tmpDest, 'r+');
   const fileSize = fs.fstatSync(outFd).size;
-  let appendCursor = Math.ceil(usedRomSize / 512) * 512;
+
+  // Scan backwards from EOF to find the true last non-0xFF byte across the entire ROM image!
+  // Boundless Black 2 (White2Upgrade/PMC) stores custom Battle Engine tables at 0x1DB03000..0x1DB6C0F7
+  // BEYOND hdr[0x80] (0x1DACC400), so we must NEVER overwrite or truncate that region!
+  let lastNonFFEnd = usedRomSize;
+  const scanChunk = Buffer.allocUnsafe(65536);
+  for (let pos = fileSize; pos > usedRomSize; ) {
+    const readStart = Math.max(usedRomSize, pos - scanChunk.length);
+    const len = pos - readStart;
+    fs.readSync(outFd, scanChunk, 0, len, readStart);
+    let foundIdx = -1;
+    for (let i = len - 1; i >= 0; i--) {
+      if (scanChunk[i] !== 0xFF) {
+        foundIdx = i;
+        break;
+      }
+    }
+    if (foundIdx >= 0) {
+      lastNonFFEnd = readStart + foundIdx + 1;
+      break;
+    }
+    pos = readStart;
+  }
+
+  // Place relocated NARCs 1 MiB past the true last non-0xFF byte (64 KiB aligned)
+  let appendCursor = Math.ceil((Math.max(usedRomSize, lastNonFFEnd) + 0x100000) / 65536) * 65536;
 
   function writeOrRelocate(fid, dataBuf) {
     const fatEntry = Buffer.alloc(8);

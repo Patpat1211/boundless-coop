@@ -119,8 +119,21 @@ export class Bw2RamBridge {
         if (first?.valid) return this.cachedPartyOffset;
       }
     }
-    // Scan SaveData region 0x20c000..0x228000 for PokeParty header: [u32 maxCap=6, u32 curCount=1..6, 220B PartyPokemon]
-    for (let off = 0x20C000; off < 0x228000; off += 4) {
+    // Fast-path check at verified Boundless Black 2 (IMWE) SaveBlock PokeParty offset 0x2534B4!
+    for (const fastOff of [0x2534B4, 0x2234B4]) {
+      if (ramBuf.readUInt32LE(fastOff) === 6) {
+        const cnt = ramBuf.readUInt32LE(fastOff + 4);
+        if (cnt >= 1 && cnt <= 6) {
+          const mon = decryptPartyPokemon(ramBuf.subarray(fastOff + 8, fastOff + 228));
+          if (mon?.valid && mon.level >= 1 && mon.level <= 100) {
+            this.cachedPartyOffset = fastOff;
+            return fastOff;
+          }
+        }
+      }
+    }
+    // Fallback scan across SaveData region 0x20C000..0x280000 for PokeParty header: [u32 maxCap=6, u32 curCount=1..6, 220B PartyPokemon]
+    for (let off = 0x20C000; off < 0x280000; off += 4) {
       if (ramBuf.readUInt32LE(off) === 6) {
         const cnt = ramBuf.readUInt32LE(off + 4);
         if (cnt >= 1 && cnt <= 6) {
