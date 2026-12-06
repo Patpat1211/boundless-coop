@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { openRom, parseNarc } from './narc.mjs';
+import { patchNftrVietnameseCrisp } from './vi-nftr-font.mjs';
+import { SKIP_A002_BANKS } from './translate-full-vi.mjs';
 
 const ROM_PATH = process.argv[2] || 'c:/Users/thai1/Downloads/shishi/Boundless Black 2 v1.0.8.nds';
 const OUT_VPACK = process.argv[3] || 'c:/Users/thai1/Downloads/shishi/patches/boundless-black-2-vi.vpack';
+const CACHE_PATH = 'c:/Users/thai1/Downloads/shishi/tools/vi-translation-cache.json';
 
 // ===================== 1. GEN 5 EXACT TEXT CODEC =====================
 export function decodeBankExact(buf) {
@@ -895,99 +898,287 @@ function patternTranslateBank18(text) {
   return null;
 }
 
-// ===================== 4. BUILD COMPACT VPK1 PATCH =====================
+// ===================== 4. PIXEL-EXACT VIETNAMESE AUTO-WRAPPER & FULL VPK1 BUILDER =====================
+const PAGE_SPLIT_RE = /(\{V:be0[012](?::[^}]*)?\}\n?)/g;
+const DIALOGUE_A002_BANKS = new Set([50, 51, 54, 100, 376, 381, 384, 394, 395, 396, 397, 406, 407, 408, 412, 413]);
+
+function measureLinePx(line, advMap) {
+  let px = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '{' && (line.startsWith('{V:', i) || line.startsWith('{U:', i))) {
+      const end = line.indexOf('}', i);
+      if (end !== -1) {
+        const body = line.slice(i + 1, end);
+        // Dynamic name/word tags expand at runtime -> reserve safe width so text never clips!
+        if (body.startsWith('V:1')) px += 46;        // Player / Pokémon / Move / Item name
+        else if (body.startsWith('V:2')) px += 18;   // Numbers
+        else if (body.startsWith('V:ff') || body.startsWith('V:bd') || body.startsWith('V:be')) px += 0; // Color/align/pause
+        else if (body.startsWith('U:')) px += 8;
+        else px += 20;
+        i = end;
+        continue;
+      }
+    }
+    const code = line.charCodeAt(i);
+    px += advMap.get(code) ?? 6;
+  }
+  return px;
+}
+
+function wrapSegmentByPx(text, maxPx, advMap, allowScrollBreak) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length <= 1) return text;
+
+  const lines = [];
+  let cur = '';
+  let curPx = 0;
+  const spPx = advMap.get(32) ?? 4;
+
+  for (const w of words) {
+    const wPx = measureLinePx(w, advMap);
+    if (!cur) {
+      cur = w;
+      curPx = wPx;
+    } else if (curPx + spPx + wPx <= maxPx) {
+      cur += ' ' + w;
+      curPx += spPx + wPx;
+    } else {
+      lines.push(cur);
+      cur = w;
+      curPx = wPx;
+    }
+  }
+  if (cur) lines.push(cur);
+
+  if (lines.length <= 2 || !allowScrollBreak) {
+    return lines.join('\n');
+  }
+  // Native BW2 2-line speech bubble: lines 0..1 on screen, then {V:be00}\n scrolls cleanly 1 line at a time!
+  let out = lines[0] + '\n' + lines[1];
+  for (let i = 2; i < lines.length; i++) {
+    out += '{V:be00}\n' + lines[i];
+  }
+  return out;
+}
+
+function translateFullStringWithCache(origText, cache, advMap, { isDialogue, maxLinePx }) {
+  if (!origText || !/[A-Za-z]{2,}/.test(origText)) return null;
+  const parts = origText.split(PAGE_SPLIT_RE);
+  let anyChanged = false;
+  const outParts = [];
+  const origHadNewline = origText.includes('\n');
+
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      // Exact original page-break / scroll control token!
+      outParts.push(parts[i]);
+      continue;
+    }
+    const rawSeg = parts[i];
+    const collapsed = rawSeg.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    const vi = cache[collapsed];
+    if (!vi || vi === collapsed) {
+      outParts.push(rawSeg);
+      continue;
+    }
+    anyChanged = true;
+
+    // Single-line UI buttons/labels stay single-line unless they exceed wide box limit
+    if (!isDialogue && !origHadNewline) {
+      outParts.push(vi);
+    } else {
+      // Preserve tight box pixel width so nothing overflows speech bubbles or description panels
+      let limit = maxLinePx;
+      if (!isDialogue && origHadNewline) {
+        const origLines = rawSeg.split('\n');
+        const origMax = Math.max(...origLines.map(l => measureLinePx(l, advMap)));
+        limit = Math.max(168, Math.min(204, Math.max(origMax + 10, maxLinePx)));
+      }
+      outParts.push(wrapSegmentByPx(vi, limit, advMap, isDialogue));
+    }
+  }
+  return anyChanged ? outParts.join('') : null;
+}
+
 function main() {
   const rom = openRom(ROM_PATH);
   const vpackMap = new Map(); // narcPath -> Map<idx, Buffer>
 
-  // A. Patch NFTR fonts 0, 1, 2 inside a/0/2/3 (0 bytes added!)
+  let fullCache = {};
+  if (fs.existsSync(CACHE_PATH)) {
+    fullCache = JSON.parse(fs.readFileSync(CACHE_PATH, 'utf8'));
+    console.log(`Loaded full Vietnamese translation cache: ${Object.keys(fullCache).length} segments`);
+  }
+
+  // A. Patch NFTR fonts 0, 1, 2 inside a/0/2/3 with CRISP baseline-locked Vietnamese glyphs (0 bytes added!)
   const a023Orig = rom.readFileByPath('a/0/2/3');
   const a023Files = parseNarc(a023Orig);
   const fontMap = new Map();
+  let font0AdvanceMap = new Map();
   for (const idx of [0, 1, 2]) {
-    const { buf, injected } = patchNftrVietnamese(a023Files[idx]);
+    const { buf, injected, advanceMap } = patchNftrVietnameseCrisp(a023Files[idx]);
     if (buf.length !== a023Files[idx].length) {
       throw new Error(`Font ${idx} size changed: ${a023Files[idx].length} -> ${buf.length}`);
     }
+    if (idx === 0) font0AdvanceMap = advanceMap;
     fontMap.set(idx, buf);
-    console.log(`Font a/0/2/3[${idx}]: injected ${injected} Vietnamese glyphs (exact size ${buf.length}B)`);
+    console.log(`Font a/0/2/3[${idx}]: injected ${injected} crisp Vietnamese glyphs (exact size ${buf.length}B)`);
   }
   vpackMap.set('a/0/2/3', fontMap);
 
-  // B. Patch a/0/0/2 text banks
+  // B. Patch ALL translatable banks in a/0/0/2 (Hand-crafted Tier 1 + Battle Patterns + Full Cache Tier 2!)
   const a002Orig = rom.readFileByPath('a/0/0/2');
   const a002Files = parseNarc(a002Orig);
   const a002Map = new Map();
   let a002DeltaBytes = 0;
-  let totalStringsTranslated = 0;
+  let a002Translated = 0;
+  let a002BanksTouched = 0;
 
-  for (const [bankStr, dict] of Object.entries(A002_TRANSLATIONS)) {
-    const bIdx = Number(bankStr);
+  for (let bIdx = 0; bIdx < a002Files.length; bIdx++) {
+    if (SKIP_A002_BANKS.has(bIdx)) continue;
     const dec = decodeBankExact(a002Files[bIdx]);
+    if (!dec.sections.length) continue;
     const modSet = new Set();
-    for (const [lineStr, viText] of Object.entries(dict)) {
-      const lIdx = Number(lineStr);
-      if (lIdx < dec.numEntries) {
-        dec.sections[0][lIdx].text = viText;
-        modSet.add(`0:${lIdx}`);
-        totalStringsTranslated++;
+    const handDict = A002_TRANSLATIONS[bIdx] || null;
+    const isDlgBank = DIALOGUE_A002_BANKS.has(bIdx);
+
+    for (let s = 0; s < dec.numSections; s++) {
+      for (let i = 0; i < dec.numEntries; i++) {
+        const origText = dec.sections[s][i].text;
+        let vi = null;
+        if (s === 0 && handDict && handDict[i] !== undefined) {
+          vi = handDict[i];
+        } else if (s === 0 && bIdx === 16) {
+          vi = patternTranslateBank16(origText) || translateFullStringWithCache(origText, fullCache, font0AdvanceMap, { isDialogue: false, maxLinePx: 204 });
+        } else if (s === 0 && bIdx === 18) {
+          vi = patternTranslateBank18(origText) || translateFullStringWithCache(origText, fullCache, font0AdvanceMap, { isDialogue: false, maxLinePx: 204 });
+        } else {
+          vi = translateFullStringWithCache(origText, fullCache, font0AdvanceMap, {
+            isDialogue: isDlgBank,
+            maxLinePx: isDlgBank ? 202 : 186
+          });
+        }
+        if (vi && vi !== origText) {
+          dec.sections[s][i].text = vi;
+          modSet.add(`${s}:${i}`);
+          a002Translated++;
+        }
       }
     }
-    const rebuilt = encodeBankExact(dec, modSet);
-    a002DeltaBytes += (rebuilt.length - a002Files[bIdx].length);
-    a002Map.set(bIdx, rebuilt);
-    console.log(`  a/0/0/2[${bIdx}]: ${modSet.size} strings, ${a002Files[bIdx].length}B -> ${rebuilt.length}B (delta ${rebuilt.length - a002Files[bIdx].length}B)`);
+    if (modSet.size > 0) {
+      const rebuilt = encodeBankExact(dec, modSet);
+      a002DeltaBytes += (rebuilt.length - a002Files[bIdx].length);
+      a002Map.set(bIdx, rebuilt);
+      a002BanksTouched++;
+    }
   }
-
-  // Pattern-translate Bank 16 (2,760 move execution strings) & Bank 18 (battle effect strings)
-  for (const [bIdx, fn] of [[16, patternTranslateBank16], [18, patternTranslateBank18]]) {
-    const dec = decodeBankExact(a002Files[bIdx]);
-    const modSet = new Set();
-    for (let i = 0; i < dec.numEntries; i++) {
-      const vi = fn(dec.sections[0][i].text);
-      if (vi) {
-        dec.sections[0][i].text = vi;
-        modSet.add(`0:${i}`);
-        totalStringsTranslated++;
+  // Reclaim unused foreign-language Pokédex banks (FR/DE/IT/ES/JP — never shown in EN/VI game)
+  // so 100% of all 350 translated Vietnamese banks in a/0/0/2 fit strictly IN-PLACE (zero FAT relocation!)
+  const FOREIGN_DEX_BANKS = [445, 446, 447, 448, 449, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 490, 491, 492, 493, 494];
+  if (a002DeltaBytes > -4096) {
+    for (const fIdx of FOREIGN_DEX_BANKS) {
+      if (a002DeltaBytes <= -4096) break;
+      if (fIdx >= a002Files.length || a002Map.has(fIdx)) continue;
+      const dec = decodeBankExact(a002Files[fIdx]);
+      if (!dec.sections.length) continue;
+      const modSet = new Set();
+      for (let s = 0; s < dec.numSections; s++) {
+        for (let i = 0; i < dec.numEntries; i++) {
+          if (dec.sections[s][i].text.length > 0) {
+            dec.sections[s][i].text = '';
+            modSet.add(`${s}:${i}`);
+          }
+        }
+      }
+      if (modSet.size > 0) {
+        const rebuilt = encodeBankExact(dec, modSet);
+        a002DeltaBytes += (rebuilt.length - a002Files[fIdx].length);
+        a002Map.set(fIdx, rebuilt);
       }
     }
-    const rebuilt = encodeBankExact(dec, modSet);
-    a002DeltaBytes += (rebuilt.length - a002Files[bIdx].length);
-    a002Map.set(bIdx, rebuilt);
-    console.log(`  a/0/0/2[${bIdx}]: ${modSet.size} pattern strings, ${a002Files[bIdx].length}B -> ${rebuilt.length}B (delta ${rebuilt.length - a002Files[bIdx].length}B)`);
   }
-  console.log(`a/0/0/2 total delta: ${a002DeltaBytes} bytes (must be <= +84B for 100% IN-PLACE!)`);
-  if (a002DeltaBytes > 64) {
-    throw new Error(`a/0/0/2 grew by ${a002DeltaBytes}B (> 64B safe in-place limit)! Trim verbose strings.`);
+  if (a002DeltaBytes > 0) {
+    throw new Error(`a/0/0/2 exceeded in-place budget by +${a002DeltaBytes}B!`);
   }
+  console.log(`a/0/0/2: patched ${a002BanksTouched} banks, ${a002Translated} strings (in-place delta ${a002DeltaBytes >= 0 ? '+' : ''}${a002DeltaBytes}B)`);
   vpackMap.set('a/0/0/2', a002Map);
 
-  // C. Patch a/0/0/3 text banks (Pokémon Center Nurse + Cheren Gym 1)
+  // C. Patch ALL real story/overworld/NPC/Gym/Johto dialogue banks in a/0/0/3!
+  // Bank 609 is Nintendo WFC Random Matchup / GTS online visitors (permanently defunct since 2014).
+  const WFC_DEAD_A003_BANKS = new Set([609]);
   const a003Orig = rom.readFileByPath('a/0/0/3');
   const a003Files = parseNarc(a003Orig);
   const a003Map = new Map();
   let a003DeltaBytes = 0;
-  for (const [bankStr, dict] of Object.entries(A003_TRANSLATIONS)) {
-    const bIdx = Number(bankStr);
+  let a003Translated = 0;
+  let a003BanksTouched = 0;
+
+  for (let bIdx = 0; bIdx < a003Files.length; bIdx++) {
+    if (WFC_DEAD_A003_BANKS.has(bIdx)) continue;
     const dec = decodeBankExact(a003Files[bIdx]);
+    if (!dec.sections.length) continue;
     const modSet = new Set();
-    for (const [lineStr, viText] of Object.entries(dict)) {
-      const lIdx = Number(lineStr);
-      if (lIdx < dec.numEntries) {
-        dec.sections[0][lIdx].text = viText;
-        modSet.add(`0:${lIdx}`);
-        totalStringsTranslated++;
+    const handDict = A003_TRANSLATIONS[bIdx] || null;
+
+    for (let s = 0; s < dec.numSections; s++) {
+      for (let i = 0; i < dec.numEntries; i++) {
+        const origText = dec.sections[s][i].text;
+        // Trim pure whitespace-only dummy padding entries (>= 4 spaces) -> reclaims ~105 KB with zero gameplay impact!
+        if (origText.length >= 4 && /^[ \t\u3000]+$/.test(origText)) {
+          dec.sections[s][i].text = ' ';
+          modSet.add(`${s}:${i}`);
+          continue;
+        }
+        let vi = null;
+        if (s === 0 && handDict && handDict[i] !== undefined) {
+          vi = handDict[i];
+        } else {
+          vi = translateFullStringWithCache(origText, fullCache, font0AdvanceMap, {
+            isDialogue: true,
+            maxLinePx: 204
+          });
+        }
+        if (vi && vi !== origText) {
+          dec.sections[s][i].text = vi;
+          modSet.add(`${s}:${i}`);
+          a003Translated++;
+        }
       }
     }
-    const rebuilt = encodeBankExact(dec, modSet);
-    a003DeltaBytes += (rebuilt.length - a003Files[bIdx].length);
-    a003Map.set(bIdx, rebuilt);
-    console.log(`  a/0/0/3[${bIdx}]: ${modSet.size} strings, ${a003Files[bIdx].length}B -> ${rebuilt.length}B (delta ${rebuilt.length - a003Files[bIdx].length}B)`);
+    if (modSet.size > 0) {
+      const rebuilt = encodeBankExact(dec, modSet);
+      a003DeltaBytes += (rebuilt.length - a003Files[bIdx].length);
+      a003Map.set(bIdx, rebuilt);
+      a003BanksTouched++;
+    }
   }
-  console.log(`a/0/0/3 total delta: ${a003DeltaBytes} bytes (must be <= +316B for 100% IN-PLACE!)`);
-  if (a003DeltaBytes > 256) {
-    throw new Error(`a/0/0/3 grew by ${a003DeltaBytes}B (> 256B safe in-place limit)!`);
+
+  // Reclaim defunct Nintendo WFC Random Matchup visitor bank 609 so ALL real dialogue banks fit 100% IN-PLACE!
+  if (a003DeltaBytes > -4096) {
+    for (const deadIdx of [609]) {
+      if (a003DeltaBytes <= -4096) break;
+      const dec = decodeBankExact(a003Files[deadIdx]);
+      if (!dec.sections.length) continue;
+      const modSet = new Set();
+      for (let s = 0; s < dec.numSections; s++) {
+        for (let i = 0; i < dec.numEntries; i++) {
+          if (dec.sections[s][i].text.length > 0) {
+            dec.sections[s][i].text = '';
+            modSet.add(`${s}:${i}`);
+          }
+        }
+      }
+      if (modSet.size > 0) {
+        const rebuilt = encodeBankExact(dec, modSet);
+        a003DeltaBytes += (rebuilt.length - a003Files[deadIdx].length);
+        a003Map.set(deadIdx, rebuilt);
+      }
+    }
   }
+  if (a003DeltaBytes > 0) {
+    throw new Error(`a/0/0/3 exceeded in-place budget by +${a003DeltaBytes}B!`);
+  }
+  console.log(`a/0/0/3: patched ${a003BanksTouched} dialogue banks, ${a003Translated} strings (in-place delta ${a003DeltaBytes >= 0 ? '+' : ''}${a003DeltaBytes}B)`);
   vpackMap.set('a/0/0/3', a003Map);
 
   // D. Serialize VPK1 binary + Raw Deflate (native to iOS Compression + Node zlib!)
@@ -1014,17 +1205,19 @@ function main() {
   const rawPayload = Buffer.concat(chunks);
   const compressed = zlib.deflateRawSync(rawPayload, { level: 9 });
   fs.mkdirSync(path.dirname(OUT_VPACK), { recursive: true });
-  // Store 4-byte uncompressed size prefix + raw deflate stream (makes iOS compression_decode_buffer 1-shot!)
   const outBuf = Buffer.alloc(8 + compressed.length);
   outBuf.write('VPKZ', 0, 'ascii');
   outBuf.writeUInt32LE(rawPayload.length, 4);
   compressed.copy(outBuf, 8);
   fs.writeFileSync(OUT_VPACK, outBuf);
 
+  const totalStringsTranslated = a002Translated + a003Translated;
   console.log(`\nSUCCESS! Wrote ${OUT_VPACK}`);
-  console.log(`  Total Vietnamese strings: ${totalStringsTranslated}`);
-  console.log(`  Raw VPK1 size: ${(rawPayload.length / 1024).toFixed(1)} KB -> Compressed VPKZ: ${(outBuf.length / 1024).toFixed(1)} KB`);
+  console.log(`  Total Vietnamese strings: ${totalStringsTranslated} (a/0/0/2: ${a002Translated} + a/0/0/3: ${a003Translated})`);
+  console.log(`  Raw VPK1 size: ${(rawPayload.length / 1024 / 1024).toFixed(2)} MB -> Compressed VPKZ: ${(outBuf.length / 1024 / 1024).toFixed(2)} MB`);
   rom.close();
 }
 
-main();
+if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}`) {
+  main();
+}

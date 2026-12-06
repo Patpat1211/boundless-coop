@@ -210,6 +210,24 @@ final class LocalAppServer {
             return
         }
 
+        if path == "/api/rom-battle-back" && req.method == "GET" {
+            let gender = (query["gender"] == "1") ? 1 : 0
+            let files = (try? FileManager.default.contentsOfDirectory(at: documentsDir, includingPropertiesForKeys: nil)) ?? []
+            if let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }),
+               let packed = RomAndSaveUtils.readBattleTrainerBackSprite(sourceURL: ndsUrl, gender: gender) {
+                sendRawResponse(
+                    fd: fd,
+                    status: "200 OK",
+                    mime: "application/octet-stream",
+                    body: packed,
+                    extraHeaders: ["Cache-Control: public, max-age=86400"]
+                )
+            } else {
+                sendRawResponse(fd: fd, status: "404 Not Found", mime: "text/plain", body: Data())
+            }
+            return
+        }
+
         if path == "/api/local-rom" && req.method == "GET" {
             guard let prepared = resolvePreparedRom() else {
                 sendJsonResponse(fd: fd, status: 404, obj: ["error": "Chưa có file .nds trong ứng dụng. Hãy bấm Chọn file .nds!"])
@@ -452,7 +470,7 @@ final class LocalAppServer {
         }
 
         let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v222"
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v240"
 
         // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
         if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {

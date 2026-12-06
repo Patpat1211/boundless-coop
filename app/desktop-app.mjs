@@ -191,7 +191,7 @@ export async function startDesktopAppInstance(opts = {}) {
 
     const vpSize = hasVpack ? fs.statSync(vpackPath).size : 0;
     const variant = `${useRaw ? 'raw' : 'coop'}-${hasVpack ? 'vi' : 'en'}`;
-    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v222`;
+    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v240`;
     if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
       return cachedRomInfo;
     }
@@ -309,6 +309,28 @@ export async function startDesktopAppInstance(opts = {}) {
         'Cache-Control': 'public, max-age=86400'
       });
       res.end(data);
+      return;
+    }
+
+    if (url.pathname === '/api/rom-battle-back' && req.method === 'GET') {
+      const gender = url.searchParams.get('gender') === '1' ? 1 : 0;
+      const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
+      if (!rootFiles.length) { res.writeHead(404); res.end(); return; }
+      try {
+        const { openRom, parseNarc } = await import('../tools/narc.mjs');
+        const rom = openRom(path.join(ROOT_DIR, rootFiles[0]));
+        const a072 = parseNarc(rom.readFileByPath('a/0/7/2'));
+        rom.close();
+        const ncgr = a072[gender === 1 ? 9 : 1];
+        const nclr = a072[gender === 1 ? 15 : 7];
+        const hdr = Buffer.alloc(4);
+        hdr.writeUInt32LE(ncgr.length, 0);
+        const packed = Buffer.concat([hdr, ncgr, nclr]);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': packed.length, 'Cache-Control': 'public, max-age=86400' });
+        res.end(packed);
+      } catch {
+        res.writeHead(404); res.end();
+      }
       return;
     }
 

@@ -1,6 +1,6 @@
 import createDesmume from '/core/nds.js';
 import { DualScreenRenderer } from './shader-display.js';
-import { renderRemotePlayersOverlay, warmTrainerBtxCache } from './trainer-sprites.js';
+import { renderRemotePlayersOverlay, renderCoopBattleIntroOverlay, warmTrainerBtxCache } from './trainer-sprites.js';
 import { SPECIES_NAMES, TRAINER_NAMES, ZONE_NAMES_STATIC } from './game-data.js';
 
 const KEY_BITS = {
@@ -1811,7 +1811,7 @@ function pollBw2Ram(forceParty = false) {
   };
 
   const hudTag = document.getElementById('hudLocationTag');
-  if (valid && state.myPlayerId) {
+  if (valid && state.myPlayerId && !inBattleOverlay && !state.lockstep) {
     hudTag.classList.remove('hidden');
     const otherZonePeers = [...state.peersMap.values()]
       .filter(p => p.overworld?.valid && p.overworld.zoneId !== zoneId)
@@ -2257,6 +2257,79 @@ function buildPatchedDuplicateEnemy(origRaw220, saltXor) {
   return copy;
 }
 
+/**
+ * Deterministically builds the interleaved Co-op battle roster (identical on BOTH devices!).
+ * Automatically salts any colliding PID (e.g. if two friends cloned the same .sav file)
+ * so every single Pokémon has a 100% unique owner in battle AND restores cleanly afterward!
+ */
+function buildDeterministicMergedRoster(msg) {
+  const rosterEntries = Object.entries(msg.roster || {})
+    .map(([pid, info]) => ({
+      playerId: pid,
+      fieldPosition: info.fieldPosition ?? 0,
+      name: info.name || pid,
+      gender: info.gender === 1 ? 1 : (state.peersMap.get(pid)?.overworld?.gender === 1 ? 1 : 0),
+      party: info.party || []
+    }))
+    .sort((a, b) => a.fieldPosition - b.fieldPosition);
+
+  const merged = []; // { slotIdx, playerId, playerName, origPid, effectivePid, displayName, raw220 }
+  const usedPids = new Set();
+  const pidToOwner = new Map();
+  const pidToName = new Map();
+  const saltedToOrigPid = new Map();
+  const playerMonPids = new Map(rosterEntries.map(r => [r.playerId, new Set()]));
+  const playerMergedSlots = new Map(rosterEntries.map(r => [r.playerId, []]));
+  const maxLen = Math.max(0, ...rosterEntries.map(r => r.party.length));
+
+  for (let round = 0; round < maxLen && merged.length < 6; round++) {
+    for (const r of rosterEntries) {
+      if (merged.length >= 6) break;
+      const mon = r.party[round];
+      if (!mon?.rawEncryptedBase64) continue;
+      const bytes = base64ToBytes(mon.rawEncryptedBase64);
+      if (bytes.length < 220) continue;
+
+      let raw220 = bytes.slice(0, 220);
+      const mDv = new DataView(raw220.buffer, raw220.byteOffset, 220);
+      const origPid = mDv.getUint32(0, true) >>> 0;
+      let effectivePid = origPid;
+      if (usedPids.has(effectivePid)) {
+        // Collision guard (e.g. identical cloned save): deterministically re-key PID on BOTH devices
+        let salt = (0x5A3C0001 + merged.length * 0x01010101) >>> 0;
+        while (usedPids.has(((origPid ^ salt) >>> 0) || 1)) salt = (salt + 0x9E3779B9) >>> 0;
+        effectivePid = ((origPid ^ salt) >>> 0) || 1;
+        const parsed = readFullPartyMon(mDv, 0);
+        if (parsed) {
+          parsed.pid = effectivePid;
+          writeFullPartyMon(mDv, 0, parsed);
+        }
+        saltedToOrigPid.set(effectivePid, origPid);
+      }
+      usedPids.add(effectivePid);
+
+      const slotIdx = merged.length;
+      const displayName = mon.nickname || mon.speciesName || `Pokémon #${slotIdx + 1}`;
+      pidToOwner.set(effectivePid, r.playerId);
+      pidToName.set(effectivePid, displayName);
+      playerMonPids.get(r.playerId).add(effectivePid);
+      playerMergedSlots.get(r.playerId).push(slotIdx + 1);
+
+      merged.push({
+        slotIdx,
+        playerId: r.playerId,
+        playerName: r.name,
+        origPid,
+        effectivePid,
+        displayName,
+        raw220
+      });
+    }
+  }
+
+  return { rosterEntries, merged, pidToOwner, pidToName, saltedToOrigPid, playerMonPids, playerMergedSlots };
+}
+
 function injectCoopTeamIntoLiveBattle(msg) {
   if (!state.core || !state.romLoaded) return false;
   const heap = state.core.HEAPU8;
@@ -2277,38 +2350,26 @@ function injectCoopTeamIntoLiveBattle(msg) {
     ownPids.add(pid);
   }
 
-  // 2. Interleave participant chosen teams so Turn 1 sends out each player's Lead Pokémon side-by-side!
-  const rosterEntries = Object.entries(msg.roster || {})
-    .map(([pid, info]) => ({ playerId: pid, fieldPosition: info.fieldPosition ?? 0, party: info.party || [], name: info.name || pid }))
-    .sort((a, b) => a.fieldPosition - b.fieldPosition);
+  // 2. Interleave participant chosen teams deterministically (with PID-collision protection!)
+  const built = buildDeterministicMergedRoster(msg);
+  if (built.merged.length < 2) return false;
 
-  const mergedRaw = [];
   const teammatePids = new Set();
   const leadNames = [];
-  const maxLen = Math.max(0, ...rosterEntries.map(r => r.party.length));
-  for (let round = 0; round < maxLen && mergedRaw.length < 6; round++) {
-    for (const r of rosterEntries) {
-      if (mergedRaw.length >= 6) break;
-      const mon = r.party[round];
-      if (!mon?.rawEncryptedBase64) continue;
-      const bytes = base64ToBytes(mon.rawEncryptedBase64);
-      if (bytes.length < 220) continue;
-      const mDv = new DataView(bytes.buffer, bytes.byteOffset, 220);
-      const monPid = mDv.getUint32(0, true) >>> 0;
-      if (r.playerId !== state.myPlayerId) teammatePids.add(monPid);
-      if (round === 0) leadNames.push(`${mon.speciesName || 'Pokémon'} (${r.name})`);
-      mergedRaw.push(bytes.subarray(0, 220));
+  for (const m of built.merged) {
+    if (m.playerId !== state.myPlayerId) teammatePids.add(m.effectivePid);
+    if (m.slotIdx < built.rosterEntries.length) {
+      leadNames.push(`${m.displayName} (${m.playerName})`);
     }
   }
-  if (mergedRaw.length < 2) return false;
 
   // 3. Write merged Co-op team directly into BtlSetup->party[0] AND SaveBlock PokeParty!
-  for (let i = 0; i < mergedRaw.length; i++) {
-    heap.set(mergedRaw[i], state.mainMemPtr + btl.party0Off + 8 + i * 220);
-    heap.set(mergedRaw[i], state.mainMemPtr + savePartyOff + 8 + i * 220);
+  for (let i = 0; i < built.merged.length; i++) {
+    heap.set(built.merged[i].raw220, state.mainMemPtr + btl.party0Off + 8 + i * 220);
+    heap.set(built.merged[i].raw220, state.mainMemPtr + savePartyOff + 8 + i * 220);
   }
-  dv.setUint32(btl.party0Off + 4, mergedRaw.length, true);
-  dv.setUint32(savePartyOff + 4, mergedRaw.length, true);
+  dv.setUint32(btl.party0Off + 4, built.merged.length, true);
+  dv.setUint32(savePartyOff + 4, built.merged.length, true);
 
   // 4. Upgrade Battle Style to Double (2P) or Triple (3P) and ensure enemy side has enough slots!
   const targetStyle = msg.mode === 'TRIPLE_3P' ? 2 : 1; // 1 = Double, 2 = Triple
@@ -2329,13 +2390,27 @@ function injectCoopTeamIntoLiveBattle(msg) {
     savePartyOff,
     origRawSlots,
     ownPids,
-    teammatePids
+    teammatePids,
+    saltedToOrigPid: built.saltedToOrigPid
   };
 
   document.getElementById('coopBattleLiveText').textContent =
     `🤝 Co-op ${targetStyle === 2 ? '3P Triple' : '2P Double'} · ${leadNames.join(' + ')}`;
   coopBattleLiveBar.classList.remove('hidden');
   return true;
+}
+
+function unsaltRawMonIfNeeded(raw220, effectivePid, saltedToOrigPid) {
+  const origPid = saltedToOrigPid?.get(effectivePid);
+  if (origPid === undefined || origPid === effectivePid) return { pid: effectivePid, raw: raw220 };
+  const copy = new Uint8Array(raw220);
+  const dv = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+  const parsed = readFullPartyMon(dv, 0);
+  if (parsed) {
+    parsed.pid = origPid;
+    writeFullPartyMon(dv, 0, parsed);
+  }
+  return { pid: origPid, raw: copy };
 }
 
 function restorePartyAfterCoopBattle() {
@@ -2352,13 +2427,14 @@ function restorePartyAfterCoopBattle() {
 
   for (let i = 0; i < postCount; i++) {
     const off = bk.savePartyOff + 8 + i * 220;
-    const pid = dv.getUint32(off, true) >>> 0;
+    const effPid = dv.getUint32(off, true) >>> 0;
     const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
-    if (bk.teammatePids.has(pid)) continue; // Strip teammate's Pokémon!
-    if (bk.ownPids.has(pid)) {
-      updatedByPid.set(pid, raw); // Preserve real post-battle HP/PP/EXP/Level/Status!
-    } else if (pid !== 0) {
-      newlyCaught.push(raw); // Keep any Wild Pokémon you caught!
+    if (bk.teammatePids.has(effPid)) continue; // Strip teammate's Pokémon!
+    const restoredMon = unsaltRawMonIfNeeded(raw, effPid, bk.saltedToOrigPid);
+    if (bk.ownPids.has(restoredMon.pid)) {
+      updatedByPid.set(restoredMon.pid, restoredMon.raw); // Preserve real post-battle HP/PP/EXP/Level/Status!
+    } else if (restoredMon.pid !== 0) {
+      newlyCaught.push(restoredMon.raw); // Keep any Wild Pokémon you caught!
     }
   }
 
@@ -2393,6 +2469,7 @@ const LOCKSTEP_SLICE_FRAMES = 4;   // 4 DS frames per slice (~67ms, 15 tiny pack
 const LOCKSTEP_LEAD_SLICES = 2;    // 2-slice (8 frame = 133ms) jitter buffer for 60 FPS Wi-Fi/VPN smoothness
 const SNAPSHOT_CHUNK_BYTES = 65536; // 64 KB binary chunks (~87 KB base64 JSON line)
 const BTL_CLIENT_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x63, 0x6C, 0x69, 0x65, 0x6E, 0x74, 0x2E, 0x63, 0x00]; // "btl_client.c\0"
+const BTL_POKEPARAM_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x70, 0x6F, 0x6B, 0x65, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x2E, 0x63, 0x00]; // "btl_pokeparam.c\0"
 
 async function compressStateBytes(rawU8) {
   if (typeof CompressionStream === 'undefined') {
@@ -2421,25 +2498,17 @@ async function decompressStateBytes(dataU8, compressed) {
 }
 
 function createLockstepContext(msg, isInitiator) {
-  const rosterEntries = Object.entries(msg.roster || {})
-    .map(([pid, info]) => ({
-      playerId: pid,
-      fieldPosition: info.fieldPosition ?? 0,
-      name: info.name || pid,
-      party: info.party || []
-    }))
-    .sort((a, b) => a.fieldPosition - b.fieldPosition);
+  const built = buildDeterministicMergedRoster(msg);
+  const rosterEntries = built.rosterEntries;
 
   const participants = rosterEntries.map(r => r.playerId);
   const playerNames = new Map(rosterEntries.map(r => [r.playerId, r.name]));
-  const playerMonPids = new Map();
+  const playerGenders = new Map(rosterEntries.map(r => [
+    r.playerId,
+    r.playerId === state.myPlayerId ? (state.localOverworld?.gender === 1 ? 1 : 0) : r.gender
+  ]));
   const slotLeadNames = new Map();
   for (const r of rosterEntries) {
-    const pidSet = new Set();
-    for (const m of r.party) {
-      if (m?.pid !== undefined) pidSet.add(m.pid >>> 0);
-    }
-    playerMonPids.set(r.playerId, pidSet);
     slotLeadNames.set(r.fieldPosition, r.party[0]?.nickname || r.party[0]?.speciesName || 'Pokémon');
   }
 
@@ -2450,7 +2519,12 @@ function createLockstepContext(msg, isInitiator) {
     mode: msg.mode || 'DOUBLE_2P',
     participants,
     playerNames,
-    playerMonPids,
+    playerGenders,
+    playerMonPids: built.playerMonPids,
+    playerMergedSlots: built.playerMergedSlots,
+    pidToOwner: built.pidToOwner,
+    pidToName: built.pidToName,
+    saltedToOrigPid: built.saltedToOrigPid,
     slotLeadNames,
     running: false,
     execSlice: 0,
@@ -2462,8 +2536,20 @@ function createLockstepContext(msg, isInitiator) {
     latchedTx: 0,
     latchedTy: 0,
     btlClientBase: -1,
+    pokeParamBases: [],
+    sawFirstMenu: false,
+    introTick: 0,
+    p1BackSeenFrame: -1,
+    introCleared: false,
+    // Deterministic handoff release guard (identical on all machines -> zero cross-turn input bleed!)
+    handoffGuardFrames: 0,
+    prevTurnSelecting: false,
+    prevExecOwner: null,
+    prevExecSlot: -1,
+    lastProgressMs: 0,
     lastBannerKey: '',
     lastOwnerPid: null,
+    lastTurnSelecting: false,
     // Guest-only snapshot to restore Guest back to their own world with updated EXP/HP/PP/Level!
     guestPreBattleState: null,
     guestSavePartyOff: null,
@@ -2498,13 +2584,64 @@ function scanBtlClientBase(heap) {
   return -1;
 }
 
-function hasAliveMonForPlayer(dv, savePartyOff, pidSet) {
+function scanBtlPokeParamBases(heap, dv) {
+  const ramStart = state.mainMemPtr;
+  const found = [];
+  for (let off = 0x240000; off < 0x3D0000; off++) {
+    if (heap[ramStart + off] !== 0x62) continue;
+    let match = true;
+    for (let k = 1; k < BTL_POKEPARAM_TAG.length; k++) {
+      if (heap[ramStart + off + k] !== BTL_POKEPARAM_TAG[k]) { match = false; break; }
+    }
+    if (!match) continue;
+    const base = off + 0x18;
+    if (base + 0x18 >= 4 * 1024 * 1024) continue;
+    const monPtr = dv.getUint32(base, true);
+    if (monPtr >= 0x02200000 && monPtr < 0x023F0000) {
+      found.push(base);
+    }
+  }
+  return found;
+}
+
+function readLiveSlotInfo(dv, ppBase) {
+  if (ppBase === undefined || ppBase < 0 || ppBase + 0x14 >= 4 * 1024 * 1024) return null;
+  const monPtr = dv.getUint32(ppBase, true);
+  if (monPtr < 0x02200000 || monPtr >= 0x023F0000) return null;
+  const pid = dv.getUint32(monPtr - 0x02000000, true) >>> 0;
+  const species = dv.getUint16(ppBase + 0x0C, true);
+  const maxHp = dv.getUint16(ppBase + 0x0E, true); // BW2 btl_pokeparam.c: +0x0E = maxHp
+  const hp = dv.getUint16(ppBase + 0x10, true);    // BW2 btl_pokeparam.c: +0x10 = currentHp
+  return { pid, species, hp, maxHp };
+}
+
+/**
+ * Reads the LIVE Pokémon standing in active battlefield slot `slotIdx` (0, 1, or 2)
+ * via BW2's own `btl_client + 0x120` active-slot `btl_pokeparam*` table.
+ * Always reflects mid-battle switch-ins, Volt Switch / U-turn, Roar, and fainted replacements!
+ */
+function readActiveSlotInfo(dv, btlClientBase, slotIdx, fallbackBases = null) {
+  if (btlClientBase >= 0 && btlClientBase + 0x124 < 4 * 1024 * 1024) {
+    const tablePtr = dv.getUint32(btlClientBase + 0x120, true);
+    if (tablePtr >= 0x02200000 && tablePtr < 0x023F0000) {
+      const ppPtr = dv.getUint32((tablePtr - 0x02000000) + slotIdx * 4, true);
+      if (ppPtr >= 0x02200000 && ppPtr < 0x023F0000) {
+        const info = readLiveSlotInfo(dv, ppPtr - 0x02000000);
+        if (info) return info;
+      }
+    }
+  }
+  return fallbackBases ? readLiveSlotInfo(dv, fallbackBases[slotIdx]) : null;
+}
+
+function hasAliveMonForPlayer(dv, savePartyOff, pidSet, excludeActivePids = null) {
   if (savePartyOff === null || !pidSet || pidSet.size === 0) return true;
   const cnt = Math.min(6, dv.getUint32(savePartyOff + 4, true));
   for (let s = 0; s < cnt; s++) {
     const off = savePartyOff + 8 + s * 220;
     const pid = dv.getUint32(off, true) >>> 0;
     if (!pidSet.has(pid)) continue;
+    if (excludeActivePids && excludeActivePids.has(pid)) continue;
     const mon = readFullPartyMon(dv, off);
     if (mon && mon.sView.getUint16(6, true) > 0) return true;
   }
@@ -2513,27 +2650,51 @@ function hasAliveMonForPlayer(dv, savePartyOff, pidSet) {
 
 /**
  * Deterministically determines WHICH participant controls DS input on the current frame,
- * evaluated identically on BOTH devices from bit-identical BW2 Battle RAM (btl_client.c[0]).
+ * evaluated identically on ALL devices from bit-identical BW2 Battle RAM
+ * (`btl_client.c[0]` + live `btl_pokeparam.c[0..numActive-1]`).
+ *
+ * Verified BW2 Invariants across Turn 1, Turn 2, Turn 3...N, Cancel(B), & Fainted Switch-in:
+ * - `ui188 === 0` => btl_client is actively waiting for human input (NEVER gate on ui144===1, which becomes 36 on Turn 2+!).
+ * - `ui188 === 0 && ui140 === 1 && curSlot < numActive` => Command/Move/Target/Bag/Party selection for live active slot `curSlot`.
+ * - `ui188 === 0 && ls.sawFirstMenu && curSlot >= numActive` => Fainted forced replacement switch-in screen.
  */
 function getDeterministicBattleInputOwner(heap, dv, ls) {
   if (ls.btlClientBase < 0) {
     ls.btlClientBase = scanBtlClientBase(heap);
   }
   const base = ls.btlClientBase;
-  if (base < 0 || base + 0x150 >= 4 * 1024 * 1024) {
-    return { selecting: false, slot: -1, ownerPid: ls.initiatorId };
+  if (base < 0 || base + 0x190 >= 4 * 1024 * 1024) {
+    return { selecting: false, slot: -1, ownerPid: ls.initiatorId, monName: '', isSwitchIn: false };
   }
 
   const numActive = dv.getUint8(base + 0x124);
   const curSlot = dv.getUint8(base + 0x125);
+  const uiSlot = dv.getUint8(base + 0x126); // 0..numActive-1 when Fight menu is open for curSlot; 0xFF during mid-battle story speech!
   const ui140 = dv.getUint8(base + 0x140);
   const ui144 = dv.getUint8(base + 0x144);
+  const ui188 = dv.getUint8(base + 0x188);
 
-  // Verified Boundless Black 2 btl_client.c[0] state machine:
-  // ui140 === 1 && ui144 === 1 && curSlot < numActive => actively selecting Fight/Bag/Pokemon/Move/Target for curSlot!
-  if (ui140 === 1 && ui144 === 1 && numActive >= 1 && numActive <= 3 && curSlot < numActive) {
-    let ownerPid = ls.participants[curSlot % ls.participants.length] || ls.initiatorId;
-    // Edge case: if a teammate has 0 living Pokémon remaining, fall back to a teammate with living Pokémon
+  if (ls.pokeParamBases.length < numActive && numActive >= 1 && numActive <= 3) {
+    ls.pokeParamBases = scanBtlPokeParamBases(heap, dv);
+  }
+
+  // CASE 1: Normal command / move / target / bag / switch selection (Turn 1, Turn 2, Turn 3... AND post-switch-in turns!)
+  // Verified live BW2 btl_client.c invariants:
+  // - Do NOT gate on ui140===1 or ui144===1 (those hold last server-packet actor/move byte: 12/13/36/150 on Turn 2+!).
+  // - ui188 === 0 on normal turns AND ui188 === 2 right after a fainted switch-in (ui188 === 1 during animations!).
+  // - Requiring `uiSlot === curSlot` guarantees mid-battle Rival/Gym story speech (`uiSlot === 0xFF`) never false-triggers!
+  const pastIntro = ls.sawFirstMenu || ui140 !== 0 || ui144 !== 0;
+  if (pastIntro && ui188 !== 1 && numActive >= 1 && numActive <= 3 && curSlot < numActive && uiSlot === curSlot) {
+    ls.sawFirstMenu = true;
+    const liveSlot = readActiveSlotInfo(dv, base, curSlot, ls.pokeParamBases);
+    let ownerPid = (liveSlot && ls.pidToOwner.get(liveSlot.pid))
+      || ls.participants[curSlot % ls.participants.length]
+      || ls.initiatorId;
+    const monName = (liveSlot && ls.pidToName.get(liveSlot.pid))
+      || ls.slotLeadNames.get(curSlot)
+      || `Ô #${curSlot + 1}`;
+
+    // Fallback if owner has 0 living Pokémon remaining so battle never softlocks
     const saveOff = locateSavePartyOff(dv);
     if (!hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(ownerPid))) {
       for (const pid of ls.participants) {
@@ -2543,68 +2704,120 @@ function getDeterministicBattleInputOwner(heap, dv, ls) {
         }
       }
     }
-    return { selecting: true, slot: curSlot, ownerPid };
+    return { selecting: true, slot: curSlot, ownerPid, monName, isSwitchIn: false };
   }
 
-  // Fainted replacement switch-in screen (ui140 === 1 && ui144 === 2): give control to the player whose front slot fainted
-  if (ui140 === 1 && ui144 === 2 && numActive >= 1 && numActive <= 3) {
+  // CASE 2: Fainted forced replacement switch-in ("Battle using which Pokémon?").
+  // Verified on live BW2 RAM: the Party Switch-In sub-app runs with ui188 === 1 (NOT 0!) and curSlot >= numActive,
+  // while the fainted active slot (read via btl_client+0x120 active pointer table) has currentHp (+0x10) === 0
+  // AND at least one alive bench mon exists. Automatically clears the instant the replacement enters the active slot!
+  if (ls.sawFirstMenu && numActive >= 1 && numActive <= 3 && curSlot >= numActive) {
     const saveOff = locateSavePartyOff(dv);
-    if (saveOff !== null) {
+    const activeAlivePids = new Set();
+    let faintedSlot = -1;
+    let faintOwner = null;
+    let faintMonName = '';
+
+    for (let s = 0; s < numActive; s++) {
+      const info = readActiveSlotInfo(dv, base, s, ls.pokeParamBases);
+      if (!info) continue;
+      if (info.hp > 0) {
+        activeAlivePids.add(info.pid);
+      } else if (faintedSlot < 0) {
+        faintedSlot = s;
+        faintOwner = ls.pidToOwner.get(info.pid) || ls.participants[s % ls.participants.length];
+        faintMonName = ls.pidToName.get(info.pid) || `Ô #${s + 1}`;
+      }
+    }
+
+    // Fallback check against SaveParty front slots if pokeparam wasn't ready
+    if (faintedSlot < 0 && saveOff !== null) {
       for (let s = 0; s < Math.min(numActive, ls.participants.length); s++) {
         const m = readFullPartyMon(dv, saveOff + 8 + s * 220);
         if (m && m.sView.getUint16(6, true) === 0) {
-          const faintOwner = ls.participants[s];
-          if (hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(faintOwner))) {
-            return { selecting: true, slot: s, ownerPid: faintOwner, isSwitchIn: true };
-          }
+          faintedSlot = s;
+          faintOwner = ls.pidToOwner.get(m.pid >>> 0) || ls.participants[s];
+          faintMonName = ls.pidToName.get(m.pid >>> 0) || `Ô #${s + 1}`;
+          break;
         }
       }
     }
-    return { selecting: true, slot: 0, ownerPid: ls.initiatorId, isSwitchIn: true };
+
+    if (faintOwner) {
+      let chosenOwner = null;
+      if (hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(faintOwner), activeAlivePids)) {
+        chosenOwner = faintOwner;
+      } else {
+        for (const pid of ls.participants) {
+          if (hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(pid), activeAlivePids)) {
+            chosenOwner = pid;
+            break;
+          }
+        }
+      }
+      // Only enter forced switch-in mode if a living bench Pokémon actually exists to replace the fainted slot!
+      if (chosenOwner) {
+        return { selecting: true, slot: faintedSlot, ownerPid: chosenOwner, monName: faintMonName, isSwitchIn: true };
+      }
+    }
   }
 
-  // Intro / Turn execution / Battle text boxes: Initiator's A press advances dialogue smoothly
-  return { selecting: false, slot: -1, ownerPid: ls.initiatorId };
+  // CASE 3: Battle intro / turn execution / HP drain / faint text boxes (ONLY Initiator A advances dialogue!)
+  return { selecting: false, slot: -1, ownerPid: ls.initiatorId, monName: '', isSwitchIn: false };
 }
 
 function updateCoopTurnBanner(turnInfo, ls) {
   const isMyTurn = turnInfo.selecting && turnInfo.ownerPid === state.myPlayerId;
   const isPeerTurn = turnInfo.selecting && turnInfo.ownerPid !== state.myPlayerId;
-  const key = `${turnInfo.selecting ? 1 : 0}:${turnInfo.slot}:${turnInfo.ownerPid}:${turnInfo.isSwitchIn ? 1 : 0}`;
+  const key = `${turnInfo.selecting ? 1 : 0}:${turnInfo.slot}:${turnInfo.ownerPid}:${turnInfo.isSwitchIn ? 1 : 0}:${turnInfo.monName || ''}`;
   if (key === ls.lastBannerKey) return;
   ls.lastBannerKey = key;
 
   coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
   const txtEl = document.getElementById('coopBattleLiveText');
-  const monLabel = ls.slotLeadNames.get(turnInfo.slot) || `Ô #${turnInfo.slot + 1}`;
+  const monLabel = turnInfo.monName || ls.slotLeadNames.get(turnInfo.slot) || `Ô #${turnInfo.slot + 1}`;
+  const mySlots = ls.playerMergedSlots?.get(state.myPlayerId) || [];
+  const mySlotsTag = mySlots.length ? ` (#${mySlots.join(',#')})` : '';
+
   if (isMyTurn) {
     coopBattleLiveBar.classList.add('my-turn');
     txtEl.textContent = turnInfo.isSwitchIn
-      ? '🔄 LƯỢT BẠN! Chọn Pokémon thay thế ra sân'
-      : `⚔️ LƯỢT BẠN! Chọn chiêu cho ${monLabel}`;
-    if (ls.lastOwnerPid !== state.myPlayerId) triggerHaptic('medium');
+      ? `🔄 Đổi thay ${monLabel}${mySlotsTag}`
+      : `⚔️ Lượt bạn · ${monLabel}${mySlotsTag}`;
+    if (ls.lastOwnerPid !== state.myPlayerId || !ls.lastTurnSelecting) triggerHaptic('medium');
   } else if (isPeerTurn) {
     coopBattleLiveBar.classList.add('peer-turn');
     const peerName = ls.playerNames.get(turnInfo.ownerPid) || 'Đồng đội';
     txtEl.textContent = turnInfo.isSwitchIn
-      ? `⏳ Chờ ${peerName} chọn Pokémon thay thế...`
-      : `⏳ Chờ ${peerName} chọn chiêu cho ${monLabel}...`;
+      ? `⏳ ${peerName} đổi ${monLabel}`
+      : `⏳ Chờ ${peerName} · ${monLabel}`;
   } else {
-    txtEl.textContent = '⚔️ Đang thực hiện lượt đánh Co-op 3D...';
+    txtEl.textContent = ls.sawFirstMenu
+      ? '⚔️ Đang giao đấu...'
+      : '🔴⚪ Tung Poké Ball...';
   }
   ls.lastOwnerPid = turnInfo.ownerPid;
+  ls.lastTurnSelecting = turnInfo.selecting;
 }
 
 function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   const ls = state.lockstep;
   if (!ls || !ls.running || !state.core) return;
 
-  // Latch brief taps/presses so rapid taps between 4-frame slices are NEVER lost!
-  ls.latchedKeys |= combinedKeys;
-  if (touchBit) {
-    ls.latchedTouch = 1;
-    ls.latchedTx = tx;
-    ls.latchedTy = ty;
+  // Zero Input Bleed: if it is currently another teammate's turn to pick, NEVER latch local screen taps or keys!
+  if (ls.lastTurnSelecting && ls.lastOwnerPid && ls.lastOwnerPid !== state.myPlayerId) {
+    combinedKeys = 0;
+    touchBit = 0;
+    ls.latchedKeys = 0;
+    ls.latchedTouch = 0;
+  } else {
+    // Latch brief taps/presses so rapid taps between 4-frame slices are NEVER lost!
+    ls.latchedKeys |= combinedKeys;
+    if (touchBit) {
+      ls.latchedTouch = 1;
+      ls.latchedTx = tx;
+      ls.latchedTy = ty;
+    }
   }
 
   // Always produce & transmit local input slices up to (execSlice + LOCKSTEP_LEAD_SLICES) -> zero deadlock!
@@ -2638,10 +2851,23 @@ function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
 
   // Wait until ALL participants' input slices for execSlice have arrived
   const curMap = ls.slices.get(ls.execSlice);
-  if (!curMap) return;
-  for (const pid of ls.participants) {
-    if (!curMap.has(pid)) return;
+  let missingPeerId = null;
+  if (!curMap) {
+    missingPeerId = ls.participants.find(p => p !== state.myPlayerId) || null;
+  } else {
+    for (const pid of ls.participants) {
+      if (!curMap.has(pid)) { missingPeerId = pid; break; }
+    }
   }
+  if (missingPeerId) {
+    if (ls.lastProgressMs > 0 && nowMs - ls.lastProgressMs > 1800) {
+      const peerName = ls.playerNames.get(missingPeerId) || 'Đồng đội';
+      document.getElementById('coopBattleLiveText').textContent = `📶 Đang chờ tín hiệu từ ${peerName}...`;
+      ls.lastBannerKey = 'WAITING_PEER';
+    }
+    return;
+  }
+  ls.lastProgressMs = nowMs;
 
   const heap = syncCachedHeapViews();
   const dv = cachedRamDv;
@@ -2650,15 +2876,43 @@ function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   const turnInfo = getDeterministicBattleInputOwner(heap, dv, ls);
   updateCoopTurnBanner(turnInfo, ls);
 
-  const ownerFrames = curMap.get(turnInfo.ownerPid) || curMap.get(ls.initiatorId);
-  const inp = (ownerFrames && ownerFrames[ls.execSub]) || [0, 0, 0, 0];
+  // Deterministic 3-frame neutral release guard whenever ownership or slot changes -> 0 accidental double-taps across turns!
+  if (turnInfo.selecting !== ls.prevTurnSelecting ||
+      turnInfo.ownerPid !== ls.prevExecOwner ||
+      turnInfo.slot !== ls.prevExecSlot) {
+    if (turnInfo.selecting || ls.prevTurnSelecting) {
+      ls.handoffGuardFrames = 3;
+    }
+    ls.prevTurnSelecting = turnInfo.selecting;
+    ls.prevExecOwner = turnInfo.ownerPid;
+    ls.prevExecSlot = turnInfo.slot;
+  }
 
-  state.core._runFrame(1, inp[0], inp[1], inp[2], inp[3]);
+  const ownerFrames = curMap.get(turnInfo.ownerPid) || curMap.get(ls.initiatorId);
+  const rawInp = (ownerFrames && ownerFrames[ls.execSub]) || [0, 0, 0, 0];
+
+  let finalK = rawInp[0], finalT = rawInp[1], finalX = rawInp[2], finalY = rawInp[3];
+  if (ls.handoffGuardFrames > 0) {
+    ls.handoffGuardFrames--;
+    finalK = 0; finalT = 0; finalX = 0; finalY = 0;
+  } else if (!turnInfo.selecting) {
+    // During intro / attack animations / battle text: ONLY Initiator A advances dialogue (strip stray touch/B/D-Pad!)
+    finalK = finalK & KEY_BITS.A;
+    finalT = 0; finalX = 0; finalY = 0;
+  }
+
+  state.core._runFrame(1, finalK, finalT, finalX, finalY);
   drainSpuIntoRingBuffer(1, false);
 
   syncCachedHeapViews();
   if (cachedTopRgba && cachedBotRgba) {
     display.renderDualFrame(cachedTopRgba, cachedBotRgba);
+    if (!ls.sawFirstMenu) {
+      renderCoopBattleIntroOverlay(spriteOverlayCanvas, cachedTopRgba, ls);
+    } else if (!ls.introCleared) {
+      ls.introCleared = true;
+      spriteOverlayCanvas.getContext('2d').clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
+    }
   }
 
   ls.execSub++;
@@ -2689,8 +2943,9 @@ async function startCoopLockstepAsInitiator(msg) {
   state.inCoopLockstep = true;
   if (state.core?._setCheats) { const p = state.core._malloc(1); state.core.HEAPU8[p] = 0; state.core._setCheats(p); state.core._free(p); }
   resetAudioBuffer();
+  document.getElementById('hudLocationTag')?.classList.add('hidden');
   coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
-  document.getElementById('coopBattleLiveText').textContent = '🔄 Đang nén & đồng bộ trận 3D sang máy đồng đội...';
+  document.getElementById('coopBattleLiveText').textContent = '🔄 Đang đồng bộ sân 3D...';
 
   // Capture exact battle-entry savestate (with merged Co-op team already injected!)
   const stLen = state.core._stateSave();
@@ -2764,9 +3019,10 @@ function startCoopLockstepAsGuest(msg) {
   const prePtr = state.core._stateGetPointer(0) >>> 0;
   ls.guestPreBattleState = state.core.HEAPU8.slice(prePtr, prePtr + preLen);
 
+  document.getElementById('hudLocationTag')?.classList.add('hidden');
   coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
   const initName = ls.playerNames.get(ls.initiatorId) || 'Chủ trận';
-  document.getElementById('coopBattleLiveText').textContent = `🔄 Đang nhận trận đấu 3D từ ${initName}...`;
+  document.getElementById('coopBattleLiveText').textContent = `🔄 Đang nhận sân từ ${initName}...`;
 }
 
 async function finalizeGuestBattleSnapshot(ls) {
@@ -2812,9 +3068,11 @@ function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates) {
       const postCount = Math.min(6, Math.max(0, dv.getUint32(postPartyOff + 4, true)));
       for (let i = 0; i < postCount; i++) {
         const off = postPartyOff + 8 + i * 220;
-        const pid = dv.getUint32(off, true) >>> 0;
-        if (ls.guestOwnPids.has(pid)) {
-          updatedByPid.set(pid, heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220));
+        const effPid = dv.getUint32(off, true) >>> 0;
+        const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
+        const restoredMon = unsaltRawMonIfNeeded(raw, effPid, ls.saltedToOrigPid);
+        if (ls.guestOwnPids.has(restoredMon.pid)) {
+          updatedByPid.set(restoredMon.pid, restoredMon.raw);
         }
       }
     }
@@ -2851,6 +3109,7 @@ function finishCoopLockstepBattle() {
   state.lockstep = null;
   state.inCoopLockstep = false;
   state.encounterPaused = false;
+  spriteOverlayCanvas.getContext('2d').clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
   coopBattleLiveBar.classList.add('hidden');
   coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
 
@@ -2880,6 +3139,7 @@ function abortCoopLockstepAndRestore(reasonMsg) {
   state.inCoopLockstep = false;
   state.activeBattle = null;
   state.encounterPaused = false;
+  spriteOverlayCanvas.getContext('2d').clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
   coopTeamBackdrop.classList.add('hidden');
   coopBattleLiveBar.classList.add('hidden');
   coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
@@ -2895,6 +3155,7 @@ function abortCoopLockstepAndRestore(reasonMsg) {
 }
 
 document.getElementById('btnEndCoopSyncEarly').addEventListener('click', () => {
+  if (!confirm('Thoát chế độ đấu Co-op đồng bộ và quay lại chơi đơn?')) return;
   const bId = state.lockstep?.battleId || state.activeBattle?.battleId;
   if (bId) {
     sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: bId }).catch(() => {});
@@ -2951,11 +3212,13 @@ function handleP2pMessage(type, msg) {
   } else if (type === 'BATTLE_INVITE_EXPIRED') {
     document.getElementById('incomingInviteBox').classList.add('hidden');
     document.getElementById('floatingInviteToast').classList.add('hidden');
-  } else if (type === 'BATTLE_INVITE_NONE_ELIGIBLE' || type === 'BATTLE_INVITE_ALL_DECLINED') {
+  } else if (type === 'BATTLE_INVITE_NONE_ELIGIBLE' || type === 'BATTLE_INVITE_ALL_DECLINED' || type === 'BATTLE_INVITE_REJECTED') {
     document.getElementById('encModalWaitText').textContent =
-      type === 'BATTLE_INVITE_NONE_ELIGIBLE'
-        ? 'Chưa có đồng đội nào đứng cùng bản đồ để tham gia — chuyển sang Đánh 1 Mình!'
-        : 'Đồng đội đã từ chối lời mời — chuyển sang Đánh 1 Mình!';
+      type === 'BATTLE_INVITE_ALL_DECLINED'
+        ? 'Đồng đội đã từ chối lời mời — chuyển sang Đánh 1 Mình!'
+        : (type === 'BATTLE_INVITE_REJECTED'
+            ? 'Phòng đang xử lý lời mời khác — chuyển sang Đánh 1 Mình!'
+            : 'Chưa có đồng đội nào đứng cùng bản đồ để tham gia — chuyển sang Đánh 1 Mình!');
     setTimeout(() => {
       if (state.encounterPaused && !state.activeBattle) resumeIntoSoloBattle();
     }, 1300);
@@ -3034,6 +3297,12 @@ function handleP2pMessage(type, msg) {
     commitBattleResultToIndependentSave(msg.battleId, msg.perPlayerReceipts?.[state.myPlayerId]);
   } else if (type === 'BATTLE_SAFE_ABORT') {
     abortCoopLockstepAndRestore(`Trận Co-op đã hủy an toàn (${msg.code}): ${msg.message}`);
+  } else if (type === 'DISCONNECTED') {
+    const hadBattle = Boolean(state.lockstep || state.activeBattle);
+    resetRoomUi();
+    if (hadBattle) {
+      alert('Mất kết nối tới phòng Co-op — đã khôi phục lại thế giới của bạn an toàn!');
+    }
   }
 }
 

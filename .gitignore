@@ -13,3 +13,4 @@ ios-app/build/
 ios-app/Payload/
 *.ipa
 ios-app/WebBundle/
+tools/vi-translation-cache.json

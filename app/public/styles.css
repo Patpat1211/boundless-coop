@@ -957,42 +957,63 @@ input[type="range"] { width: 100%; accent-color: #3b82f6; }
 
 .coop-live-bar {
   position: fixed;
-  top: max(var(--safe-top), 6px);
-  left: 50%;
-  transform: translateX(-50%);
+  top: max(var(--safe-top), 4px);
+  right: 8px;
   z-index: 70;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  max-width: 94vw;
-  background: rgba(15, 23, 42, 0.94);
-  border: 1.5px solid rgba(56, 189, 248, 0.65);
-  color: #e0f2fe;
-  padding: 5px 11px;
+  gap: 5px;
+  height: 22px;
+  max-width: min(68vw, 245px);
+  padding: 0 3px 0 8px;
   border-radius: 999px;
-  font-size: 11.5px;
+  background: linear-gradient(180deg, rgba(30, 41, 59, 0.56) 0%, rgba(15, 23, 42, 0.48) 100%);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  backdrop-filter: blur(10px) saturate(160%);
+  border: 1px solid rgba(148, 197, 255, 0.42);
+  color: #f1f5f9;
+  font-size: 10px;
   font-weight: 700;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.6);
-  transition: background-color 0.16s ease, border-color 0.16s ease;
+  letter-spacing: 0.1px;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 3px 10px rgba(0, 0, 0, 0.28);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+#coopBattleLiveText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .coop-live-bar.my-turn {
-  background: rgba(6, 78, 59, 0.95);
-  border-color: #34d399;
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.46) 0%, rgba(6, 78, 59, 0.50) 100%);
+  border-color: rgba(110, 231, 183, 0.72);
   color: #ecfdf5;
 }
 .coop-live-bar.peer-turn {
-  background: rgba(120, 53, 15, 0.94);
-  border-color: #fbbf24;
+  background: linear-gradient(180deg, rgba(217, 119, 6, 0.38) 0%, rgba(120, 53, 15, 0.46) 100%);
+  border-color: rgba(252, 211, 77, 0.62);
   color: #fef3c7;
 }
 .coop-live-end-btn {
-  background: rgba(255, 255, 255, 0.14);
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.16);
   border: 1px solid rgba(255, 255, 255, 0.28);
   color: #fff;
-  border-radius: 999px;
-  padding: 2px 8px;
-  font-size: 10.5px;
-  font-weight: 700;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
   cursor: pointer;
+}
+.coop-live-end-btn:active {
+  background: rgba(239, 68, 68, 0.75);
 }
 .hidden { display: none !important; }

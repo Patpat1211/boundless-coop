@@ -492,7 +492,7 @@ enum RomAndSaveUtils {
         let vpSize = (vpAttr?[.size] as? UInt64) ?? 0
 
         let variantTag = useCoop ? "coop-vi" : "raw-vi"
-        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v222"
+        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v240"
         let destURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).meta")
 
@@ -525,7 +525,7 @@ enum RomAndSaveUtils {
         guard let vpk = try? Data(contentsOf: vpackURL), vpk.count > 16,
               String(data: vpk.subdata(in: 0..<4), encoding: .ascii) == "VPKZ" else { return false }
         let rawLen = Int(readU32LE(vpk, 4))
-        guard rawLen > 16 && rawLen < 16_777_216 else { return false }
+        guard rawLen > 16 && rawLen < 33_554_432 else { return false }
 
         var payload = Data(count: rawLen)
         let decodedBytes: Int = vpk.withUnsafeBytes { srcRaw in
@@ -542,12 +542,13 @@ enum RomAndSaveUtils {
         defer { try? fh.close() }
         do {
             try fh.seek(toOffset: 0)
-            let hdr = fh.readData(ofLength: 0x200)
+            var hdr = fh.readData(ofLength: 0x200)
             guard hdr.count == 0x200 else { return false }
             let fntOff = UInt64(readU32LE(hdr, 0x40))
             let fntSize = Int(readU32LE(hdr, 0x44))
             let fatOff = UInt64(readU32LE(hdr, 0x48))
             let fatSize = Int(readU32LE(hdr, 0x4C))
+            let usedRomSize = Int(readU32LE(hdr, 0x80))
             try fh.seek(toOffset: fntOff)
             let fnt = fh.readData(ofLength: fntSize)
             try fh.seek(toOffset: fatOff)
@@ -556,6 +557,22 @@ enum RomAndSaveUtils {
             let fatCount = fat.count / 8
             let attrs = try? FileManager.default.attributesOfItem(atPath: romURL.path)
             let fileSize = Int((attrs?[.size] as? UInt64) ?? 0)
+
+            // Scan backwards from EOF to protect Boundless custom tables past hdr[0x80]
+            var lastNonFFEnd = usedRomSize
+            var scanPos = fileSize
+            while scanPos > usedRomSize {
+                let readStart = max(usedRomSize, scanPos - 65536)
+                try fh.seek(toOffset: UInt64(readStart))
+                let chunk = fh.readData(ofLength: scanPos - readStart)
+                if let lastIdx = chunk.lastIndex(where: { $0 != 0xFF }) {
+                    lastNonFFEnd = readStart + lastIdx + 1
+                    break
+                }
+                scanPos = readStart
+            }
+            var appendCursor = ((max(usedRomSize, lastNonFFEnd) + 0x100000 + 65535) / 65536) * 65536
+            var didRelocate = false
 
             func maxCap(_ fid: Int, _ oldStart: Int, _ oldEnd: Int) -> Int {
                 var nextStart = fileSize
@@ -599,17 +616,37 @@ enum RomAndSaveUtils {
                     files[idx] = data
                 }
                 let newNarc = buildNarc(files, original: origNarc)
-                if newNarc.count > maxCap(fid, oldStart, oldEnd) { continue }
-
-                try fh.seek(toOffset: UInt64(oldStart))
-                fh.write(newNarc)
                 var fatEntry = Data(count: 8)
-                writeU32LE(&fatEntry, 0, UInt32(oldStart))
-                writeU32LE(&fatEntry, 4, UInt32(oldStart + newNarc.count))
+                if newNarc.count <= maxCap(fid, oldStart, oldEnd) {
+                    try fh.seek(toOffset: UInt64(oldStart))
+                    fh.write(newNarc)
+                    writeU32LE(&fatEntry, 0, UInt32(oldStart))
+                    writeU32LE(&fatEntry, 4, UInt32(oldStart + newNarc.count))
+                } else if appendCursor + newNarc.count <= fileSize {
+                    let newStart = appendCursor
+                    let newEnd = newStart + newNarc.count
+                    try fh.seek(toOffset: UInt64(newStart))
+                    fh.write(newNarc)
+                    writeU32LE(&fatEntry, 0, UInt32(newStart))
+                    writeU32LE(&fatEntry, 4, UInt32(newEnd))
+                    appendCursor = ((newEnd + 511) / 512) * 512
+                    didRelocate = true
+                } else {
+                    continue
+                }
+
                 try fh.seek(toOffset: fatOff + UInt64(fid * 8))
                 fh.write(fatEntry)
                 fat.replaceSubrange((fid * 8)..<(fid * 8 + 8), with: fatEntry)
                 patched += 1
+            }
+            if didRelocate {
+                if appendCursor > usedRomSize {
+                    writeU32LE(&hdr, 0x80, UInt32(appendCursor))
+                }
+                writeU16LE(&hdr, 0x15E, ndsHeaderCrc16(hdr))
+                try fh.seek(toOffset: 0)
+                fh.write(hdr)
             }
             try fh.synchronize()
             return patched > 0
@@ -729,5 +766,57 @@ enum RomAndSaveUtils {
         let gmifDataBase = btnfOff + btnfSize + 8
 
         return SpriteNarcIndex(romPath: sourceURL.path, gmifDataBase: gmifDataBase, count: count, btafBytes: btafBytes)
+    }
+
+    // MARK: - Fast Battle Trainer Back-Sprite Reader (a/0/7/2) for 2-Player Co-op Ball Throw Intro
+
+    static func readBattleTrainerBackSprite(sourceURL: URL, gender: Int) -> Data? {
+        guard let fh = try? FileHandle(forReadingFrom: sourceURL) else { return nil }
+        defer { try? fh.close() }
+        let hdr = fh.readData(ofLength: 0x200)
+        guard hdr.count >= 0x200 else { return nil }
+        let fntOff = UInt64(readU32LE(hdr, 0x40))
+        let fntSize = Int(readU32LE(hdr, 0x44))
+        let fatOff = UInt64(readU32LE(hdr, 0x48))
+        let fatSize = Int(readU32LE(hdr, 0x4C))
+        try? fh.seek(toOffset: fntOff)
+        let fnt = fh.readData(ofLength: fntSize)
+        try? fh.seek(toOffset: fatOff)
+        let fat = fh.readData(ofLength: fatSize)
+        let paths = resolveNitroPaths(fnt: fnt)
+        guard let fid = paths["a/0/7/2"], (fid + 1) * 8 <= fat.count else { return nil }
+        let narcStart = UInt64(readU32LE(fat, fid * 8))
+
+        try? fh.seek(toOffset: narcStart)
+        let narcHdr = fh.readData(ofLength: 28)
+        guard narcHdr.count == 28,
+              String(data: narcHdr.subdata(in: 0..<4), encoding: .ascii) == "NARC",
+              String(data: narcHdr.subdata(in: 0x10..<0x14), encoding: .ascii) == "BTAF" else { return nil }
+        let btafSize = Int(readU32LE(narcHdr, 0x14))
+        let count = Int(readU32LE(narcHdr, 0x18))
+        let ncgrIdx = (gender == 1) ? 9 : 1
+        let nclrIdx = (gender == 1) ? 15 : 7
+        guard nclrIdx < count else { return nil }
+
+        try? fh.seek(toOffset: narcStart + 0x1C)
+        let btafBytes = fh.readData(ofLength: count * 8)
+        let btnfOff = narcStart + 0x10 + UInt64(btafSize)
+        try? fh.seek(toOffset: btnfOff)
+        let btnfHdr = fh.readData(ofLength: 8)
+        let gmifDataBase = btnfOff + UInt64(readU32LE(btnfHdr, 4)) + 8
+
+        func readSub(_ idx: Int) -> Data? {
+            let s = Int(readU32LE(btafBytes, idx * 8))
+            let e = Int(readU32LE(btafBytes, idx * 8 + 4))
+            guard e > s && (e - s) <= 131_072 else { return nil }
+            try? fh.seek(toOffset: gmifDataBase + UInt64(s))
+            return fh.readData(ofLength: e - s)
+        }
+        guard let ncgr = readSub(ncgrIdx), let nclr = readSub(nclrIdx) else { return nil }
+        var packed = Data(count: 4)
+        writeU32LE(&packed, 0, UInt32(ncgr.count))
+        packed.append(ncgr)
+        packed.append(nclr)
+        return packed
     }
 }

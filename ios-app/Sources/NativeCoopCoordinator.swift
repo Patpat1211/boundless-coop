@@ -10,6 +10,7 @@ final class NativeCoopCoordinator: NSObject {
     var onEventForUi: ((_ eventName: String, _ payload: [String: Any]) -> Void)?
 
     private let lock = NSLock()
+    private let sendLock = NSLock()
     private var bonjourService: NetService?
 
     // Host state
@@ -286,6 +287,22 @@ final class NativeCoopCoordinator: NSObject {
             if var m = members[pid], m.fd == fd {
                 m.connected = false
                 members[pid] = m
+                if let inv = pendingInvite,
+                   let initId = inv["initiatorId"] as? String,
+                   let eligible = inv["eligibleIds"] as? [String],
+                   (initId == pid || eligible.contains(pid)) {
+                    let invId = (inv["inviteId"] as? String) ?? ""
+                    pendingInvite = nil
+                    inviteResponses = [:]
+                    for tid in eligible where tid != pid {
+                        if let t = members[tid], t.connected && t.fd >= 0 {
+                            writeJson(fd: t.fd, ["type": "BATTLE_INVITE_EXPIRED", "inviteId": invId])
+                        }
+                    }
+                    if initId != pid, let initM = members[initId], initM.connected && initM.fd >= 0 {
+                        writeJson(fd: initM.fd, ["type": "BATTLE_INVITE_ALL_DECLINED", "canFallbackSolo": true])
+                    }
+                }
                 if let b = activeBattle,
                    let bId = b["battleId"] as? String,
                    let parts = b["participants"] as? [String],
@@ -430,10 +447,14 @@ final class NativeCoopCoordinator: NSObject {
             ], exclude: pid)
 
         case "BATTLE_INVITE_REQUEST":
-            guard activeBattle == nil, pendingInvite == nil else { return }
+            guard activeBattle == nil, pendingInvite == nil else {
+                writeJson(fd: sender.fd, ["type": "BATTLE_INVITE_NONE_ELIGIBLE", "canFallbackSolo": true])
+                return
+            }
             let senderZone = (sender.overworld["zoneId"] as? Int) ?? -1
             let eligible = members.values.filter {
                 $0.playerId != pid && $0.role != "waiting" && $0.connected && !$0.inBackground &&
+                (($0.overworld["inBattle"] as? Bool) != true) &&
                 (($0.overworld["zoneId"] as? Int) == senderZone)
             }.map { $0.playerId }
             guard !eligible.isEmpty else {
@@ -531,9 +552,11 @@ final class NativeCoopCoordinator: NSObject {
                 var roster: [String: Any] = [:]
                 for (idx, pId) in parts.enumerated() {
                     let pParty = (battleSelections[pId]?["selectedParty"] as? [[String: Any]]) ?? []
+                    let pGender = (members[pId]?.overworld["gender"] as? Int) ?? 0
                     roster[pId] = [
                         "fieldPosition": idx,
                         "name": members[pId]?.name ?? pId,
+                        "gender": pGender,
                         "party": pParty
                     ]
                 }
@@ -875,6 +898,8 @@ final class NativeCoopCoordinator: NSObject {
         guard fd >= 0, let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         var line = data
         line.append(0x0A)
+        sendLock.lock()
+        defer { sendLock.unlock() }
         line.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             var sent = 0

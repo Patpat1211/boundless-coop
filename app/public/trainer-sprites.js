@@ -150,6 +150,337 @@ function requestBtxSprite(btxIdx) {
 export function warmTrainerBtxCache() {
   requestBtxSprite(NATE_BTX);
   requestBtxSprite(ROSA_BTX);
+  warmBattleBackCache();
+}
+
+// ================= AUTHENTIC 2-TRAINER BATTLE BACK-SPRITE INTRO (a/0/7/2) =================
+// gender (0=Nate, 1=Rosa) -> { state: 'loading'|'ready'|'error', stand, windup, throwPose }
+const battleBackBank = new Map();
+
+function lz11Decompress(src) {
+  if (!src || src.length < 4 || src[0] !== 0x11) return src;
+  let outLen = src[1] | (src[2] << 8) | (src[3] << 16);
+  let pos = 4;
+  if (outLen === 0 && src.length >= 8) {
+    outLen = (src[4] | (src[5] << 8) | (src[6] << 16) | (src[7] << 24)) >>> 0;
+    pos = 8;
+  }
+  if (outLen <= 0 || outLen > 2 * 1024 * 1024) return src;
+  const out = new Uint8Array(outLen);
+  let op = 0;
+  while (op < outLen && pos < src.length) {
+    const flags = src[pos++];
+    for (let bit = 7; bit >= 0 && op < outLen && pos < src.length; bit--) {
+      if ((flags & (1 << bit)) === 0) {
+        out[op++] = src[pos++];
+      } else {
+        const b1 = src[pos++];
+        const top = b1 >> 4;
+        let len = 0;
+        let disp = 0;
+        if (top === 0) {
+          const b2 = src[pos++];
+          const b3 = src[pos++];
+          len = (((b1 & 0x0F) << 4) | (b2 >> 4)) + 0x11;
+          disp = (((b2 & 0x0F) << 8) | b3) + 1;
+        } else if (top === 1) {
+          const b2 = src[pos++];
+          const b3 = src[pos++];
+          const b4 = src[pos++];
+          len = (((b1 & 0x0F) << 12) | (b2 << 4) | (b3 >> 4)) + 0x111;
+          disp = (((b3 & 0x0F) << 8) | b4) + 1;
+        } else {
+          const b2 = src[pos++];
+          len = top + 1;
+          disp = (((b1 & 0x0F) << 8) | b2) + 1;
+        }
+        for (let k = 0; k < len && op < outLen; k++) {
+          out[op] = op >= disp ? out[op - disp] : 0;
+          op++;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function findFourCC(bytes, str) {
+  const c0 = str.charCodeAt(0), c1 = str.charCodeAt(1), c2 = str.charCodeAt(2), c3 = str.charCodeAt(3);
+  for (let i = 0; i <= bytes.length - 4; i++) {
+    if (bytes[i] === c0 && bytes[i + 1] === c1 && bytes[i + 2] === c2 && bytes[i + 3] === c3) return i;
+  }
+  return -1;
+}
+
+function cropCanvasRegion(srcCanvas, sx, sy, sw, sh) {
+  const c = document.createElement('canvas');
+  c.width = sw;
+  c.height = sh;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  return c;
+}
+
+export function decodeBattleBackSprite(packedBytes) {
+  if (!packedBytes || packedBytes.byteLength < 64) return null;
+  const dv = new DataView(packedBytes.buffer, packedBytes.byteOffset, packedBytes.byteLength);
+  const ncgrLen = dv.getUint32(0, true);
+  if (ncgrLen < 32 || 4 + ncgrLen + 32 > packedBytes.byteLength) return null;
+
+  const ncgr = lz11Decompress(packedBytes.subarray(4, 4 + ncgrLen));
+  const nclr = lz11Decompress(packedBytes.subarray(4 + ncgrLen));
+
+  const rahcOff = findFourCC(ncgr, 'RAHC');
+  const ttlpOff = findFourCC(nclr, 'TTLP');
+  if (rahcOff < 0 || ttlpOff < 0) return null;
+
+  const palOff = ttlpOff + 24;
+  if (palOff + 32 > nclr.length) return null;
+  const nclrDv = new DataView(nclr.buffer, nclr.byteOffset, nclr.byteLength);
+  const palR = new Uint8Array(16), palG = new Uint8Array(16), palB = new Uint8Array(16), palA = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    const col = nclrDv.getUint16(palOff + i * 2, true);
+    palR[i] = ((col & 31) * 255 / 31) | 0;
+    palG[i] = (((col >> 5) & 31) * 255 / 31) | 0;
+    palB[i] = (((col >> 10) & 31) * 255 / 31) | 0;
+    palA[i] = i === 0 ? 0 : 255;
+  }
+
+  const W = 256, H = 128;
+  const pixOff = rahcOff + 32;
+  if (pixOff + (W * H) / 2 > ncgr.length) return null;
+
+  const sheet = document.createElement('canvas');
+  sheet.width = W;
+  sheet.height = H;
+  const sCtx = sheet.getContext('2d');
+  const img = sCtx.createImageData(W, H);
+  const px = img.data;
+  const total = W * H;
+  for (let i = 0; i < total; i++) {
+    const byte = ncgr[pixOff + (i >> 1)];
+    const idx = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+    const o = i << 2;
+    px[o] = palR[idx];
+    px[o + 1] = palG[idx];
+    px[o + 2] = palB[idx];
+    px[o + 3] = palA[idx];
+  }
+  sCtx.putImageData(img, 0, 0);
+
+  // Verified Boundless Black 2 a/0/7/2 back-sprite layout (256x128):
+  // Stand: x=0..48 | Windup: x=49..113 | Throw: x=114..201
+  return {
+    stand: cropCanvasRegion(sheet, 0, 0, 49, 128),
+    windup: cropCanvasRegion(sheet, 49, 0, 65, 128),
+    throwPose: cropCanvasRegion(sheet, 114, 0, 88, 128)
+  };
+}
+
+function requestBattleBackSprite(gender) {
+  const g = gender === 1 ? 1 : 0;
+  const hit = battleBackBank.get(g);
+  if (hit) return hit.state === 'ready' ? hit : null;
+
+  const rec = { state: 'loading', stand: null, windup: null, throwPose: null };
+  battleBackBank.set(g, rec);
+  fetch(`/api/rom-battle-back?gender=${g}`)
+    .then(r => (r.ok ? r.arrayBuffer() : null))
+    .then(ab => {
+      if (!ab) { rec.state = 'error'; return; }
+      const dec = decodeBattleBackSprite(new Uint8Array(ab));
+      if (!dec) { rec.state = 'error'; return; }
+      rec.stand = dec.stand;
+      rec.windup = dec.windup;
+      rec.throwPose = dec.throwPose;
+      rec.state = 'ready';
+    })
+    .catch(() => { rec.state = 'error'; });
+  return null;
+}
+
+export function warmBattleBackCache() {
+  requestBattleBackSprite(0);
+  requestBattleBackSprite(1);
+}
+
+function drawPixelPokeball(ctx, cx, cy, r, angle) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  // Top red half
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.arc(0, 0, r, Math.PI, 0);
+  ctx.fill();
+  // Bottom white half
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI);
+  ctx.fill();
+  // Outer outline & center band
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-r, 0);
+  ctx.lineTo(r, 0);
+  ctx.stroke();
+  // Center button
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Renders Player 2 (and Player 3 in Triple) authentic Nate/Rosa battle back-sprites
+ * standing alongside Player 1 and throwing their Pokéballs in sync during Co-op battle intro!
+ */
+export function renderCoopBattleIntroOverlay(overlayCanvas, topRgba, ls) {
+  const ctx = overlayCanvas.getContext('2d');
+  ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+  if (!ls || !ls.running || ls.sawFirstMenu || ls.btlClientBase < 0) return;
+  if (!ls.participants || ls.participants.length < 2) return;
+
+  ls.introTick = (ls.introTick || 0) + 1;
+
+  // Detect exact frame when Player 1's back-sprite slides into bottom-left (works for Wild, NPC & Gym battles!)
+  if (ls.p1BackSeenFrame < 0 && topRgba && topRgba.length >= 256 * 192 * 4) {
+    let nonBlackTop = 0;
+    for (let y = 16; y < 56; y += 4) {
+      for (let x = 20; x < 100; x += 6) {
+        const o = (y * 256 + x) * 4;
+        if (topRgba[o] + topRgba[o + 1] + topRgba[o + 2] > 90) nonBlackTop++;
+      }
+    }
+    if (nonBlackTop >= 20) {
+      let darkOutline = 0;
+      let brightCloth = 0;
+      for (let y = 112; y < 188; y += 2) {
+        for (let x = 2; x < 46; x += 2) {
+          const o = (y * 256 + x) * 4;
+          const r = topRgba[o], g = topRgba[o + 1], b = topRgba[o + 2];
+          if (r < 42 && g < 42 && b < 42) darkOutline++;
+          else if ((b > r + 28 && b > 90) || (r > b + 35 && r > 120)) brightCloth++;
+        }
+      }
+      if (darkOutline >= 28 && brightCloth >= 18) {
+        ls.p1BackSeenFrame = ls.introTick;
+      }
+    }
+  }
+
+  if (ls.p1BackSeenFrame < 0) return;
+  const dt = ls.introTick - ls.p1BackSeenFrame;
+  if (dt < 0 || dt > 122) return;
+
+  // Render each Co-op partner (fieldPosition 1, and 2 for 3P Triple) beside Player 1
+  const partners = ls.participants.slice(1);
+  ctx.imageSmoothingEnabled = false;
+
+  for (let pIdx = 0; pIdx < partners.length; pIdx++) {
+    const pid = partners[pIdx];
+    const gender = ls.playerGenders?.get(pid) === 1 ? 1 : 0;
+    const sheet = requestBattleBackSprite(gender);
+    if (!sheet) continue;
+
+    const scale = pIdx === 0 ? 0.88 : 0.78;
+    const baseFootY = 192;
+    let sprite = sheet.stand;
+    let baseX = 50 + pIdx * 40;
+    let alpha = 1.0;
+
+    if (dt < 12) {
+      // Smooth slide-in from right-to-left alongside P1
+      const t = dt / 12;
+      const ease = 1 - Math.pow(1 - t, 3);
+      baseX = baseX + (1 - ease) * 46;
+      alpha = Math.min(1, t * 1.4);
+    } else if (dt < 36) {
+      sprite = sheet.stand;
+    } else if (dt < 62) {
+      // Arm raised holding Pokéball (in sync with P1's "Go!" windup!)
+      sprite = sheet.windup;
+      baseX -= 8;
+    } else if (dt < 104) {
+      // Throw pose + glide off-left as Pokéball launches!
+      sprite = sheet.throwPose;
+      const throwT = (dt - 62) / 42;
+      baseX = baseX - 10 - throwT * 96;
+      if (throwT > 0.65) {
+        alpha = Math.max(0, 1 - (throwT - 0.65) / 0.35);
+      }
+    } else {
+      alpha = 0;
+    }
+
+    if (alpha > 0.02) {
+      const drawW = Math.round(sprite.width * scale);
+      const drawH = Math.round(sprite.height * scale);
+      const drawX = Math.round(baseX);
+      const drawY = Math.round(baseFootY - drawH + 10);
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(sprite, drawX, drawY, drawW, drawH);
+
+      // Compact partner trainer name pill above head during Stand/Windup
+      if (dt < 68) {
+        const label = String(ls.playerNames?.get(pid) || `P${pIdx + 2}`).slice(0, 10);
+        ctx.font = 'bold 7px monospace';
+        const tw = Math.ceil(ctx.measureText(label).width);
+        const cx = drawX + Math.round(drawW * 0.44);
+        const bx = Math.max(2, Math.min(254 - tw - 6, Math.round(cx - tw / 2 - 3)));
+        const by = Math.max(66, drawY + 6);
+        ctx.fillStyle = 'rgba(10, 15, 28, 0.82)';
+        ctx.fillRect(bx, by, tw + 6, 9);
+        ctx.strokeStyle = gender === 1 ? '#f472b6' : '#38bdf8';
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(bx + 0.5, by + 0.5, tw + 5, 8);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(label, bx + 3, by + 7);
+      }
+      ctx.restore();
+    }
+
+    // Animated Pokéball parabolic arc from Partner's throwing hand onto Slot 1 (or Slot 2) battle platform!
+    if (dt >= 64 && dt <= 98) {
+      const bt = (dt - 64) / 34; // 0..1
+      const startX = 86 + pIdx * 34;
+      const startY = 122;
+      const endX = 114 + pIdx * 36;
+      const endY = 132 - pIdx * 6;
+      const bx = startX + (endX - startX) * bt;
+      const by = startY + (endY - startY) * bt - Math.sin(bt * Math.PI) * 52;
+      drawPixelPokeball(ctx, bx, by, 5.2 - bt * 0.8, bt * Math.PI * 5);
+    }
+
+    // Crisp Pokéball release light-burst flash on Partner's Pokémon platform!
+    if (dt >= 96 && dt <= 116) {
+      const ft = (dt - 96) / 20;
+      const fx = 114 + pIdx * 36;
+      const fy = 128 - pIdx * 6;
+      const rad = 6 + ft * 28;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - ft);
+      const grad = ctx.createRadialGradient(fx, fy, 1, fx, fy, rad);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+      grad.addColorStop(0.45, 'rgba(253, 224, 71, 0.75)');
+      grad.addColorStop(1, 'rgba(253, 224, 71, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(fx, fy, rad, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
 }
 
 // Compute exact frame index for a 24-frame BW2 trainer sheet (0..11 walk, 12..23 run)

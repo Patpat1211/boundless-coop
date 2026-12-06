@@ -843,7 +843,12 @@ export class CoopRoomHost extends EventEmitter {
     if (b.participants.every(pid => b.selections.get(pid)?.ready)) {
       b.phase = 'LOADING_STAGE';
       const roster = Object.fromEntries(
-        b.participants.map((pid, idx) => [pid, { fieldPosition: idx, name: this.players.get(pid)?.name || pid, party: b.selections.get(pid).selectedParty }])
+        b.participants.map((pid, idx) => [pid, {
+          fieldPosition: idx,
+          name: this.players.get(pid)?.name || pid,
+          gender: this.players.get(pid)?.overworld?.gender === 1 ? 1 : 0,
+          party: b.selections.get(pid).selectedParty
+        }])
       );
       for (const pid of b.participants) {
         const p = this.players.get(pid);

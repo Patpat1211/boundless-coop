@@ -321,6 +321,26 @@ export function applyVietnameseVpackInPlace(romPath, vpackPath) {
   const fatCount = Math.floor(fatSize / 8);
   const fd = fs.openSync(romPath, 'r+');
   const fileSize = fs.fstatSync(fd).size;
+  const hdrBuf = Buffer.alloc(0x200);
+  fs.readSync(fd, hdrBuf, 0, 0x200, 0);
+  const usedRomSize = hdrBuf.readUInt32LE(0x80);
+
+  // Scan backwards from EOF to find true last non-0xFF byte (protects Boundless custom tables past hdr[0x80]!)
+  let lastNonFFEnd = usedRomSize;
+  const scanChunk = Buffer.allocUnsafe(65536);
+  for (let sPos = fileSize; sPos > usedRomSize; ) {
+    const readStart = Math.max(usedRomSize, sPos - scanChunk.length);
+    const len = sPos - readStart;
+    fs.readSync(fd, scanChunk, 0, len, readStart);
+    let foundIdx = -1;
+    for (let i = len - 1; i >= 0; i--) {
+      if (scanChunk[i] !== 0xFF) { foundIdx = i; break; }
+    }
+    if (foundIdx >= 0) { lastNonFFEnd = readStart + foundIdx + 1; break; }
+    sPos = readStart;
+  }
+  let appendCursor = Math.ceil((Math.max(usedRomSize, lastNonFFEnd) + 0x100000) / 65536) * 65536;
+  let didRelocate = false;
 
   function maxInPlaceCap(fid, oldStart, oldEnd) {
     let nextStart = fileSize;
@@ -362,20 +382,40 @@ export function applyVietnameseVpackInPlace(romPath, vpackPath) {
     }
     const newNarc = buildNarc(files, origNarc);
     const cap = maxInPlaceCap(fid, oldStart, oldEnd);
-    if (newNarc.length > cap) continue;
-
-    fs.writeSync(fd, newNarc, 0, newNarc.length, oldStart);
-    if (newNarc.length < oldEnd - oldStart) {
-      fs.writeSync(fd, Buffer.alloc((oldEnd - oldStart) - newNarc.length, 0xFF), 0, (oldEnd - oldStart) - newNarc.length, oldStart + newNarc.length);
-    }
     const fatEntry = Buffer.alloc(8);
-    fatEntry.writeUInt32LE(oldStart, 0);
-    fatEntry.writeUInt32LE(oldStart + newNarc.length, 4);
+
+    if (newNarc.length <= cap) {
+      fs.writeSync(fd, newNarc, 0, newNarc.length, oldStart);
+      if (newNarc.length < oldEnd - oldStart) {
+        fs.writeSync(fd, Buffer.alloc((oldEnd - oldStart) - newNarc.length, 0xFF), 0, (oldEnd - oldStart) - newNarc.length, oldStart + newNarc.length);
+      }
+      fatEntry.writeUInt32LE(oldStart, 0);
+      fatEntry.writeUInt32LE(oldStart + newNarc.length, 4);
+    } else if (appendCursor + newNarc.length <= fileSize) {
+      const newStart = appendCursor;
+      const newEnd = newStart + newNarc.length;
+      fs.writeSync(fd, newNarc, 0, newNarc.length, newStart);
+      fatEntry.writeUInt32LE(newStart, 0);
+      fatEntry.writeUInt32LE(newEnd, 4);
+      appendCursor = Math.ceil(newEnd / 512) * 512;
+      didRelocate = true;
+    } else {
+      continue;
+    }
+
     fs.writeSync(fd, fatEntry, 0, 8, fatOff + fid * 8);
     fatEntry.copy(fatBuf, fid * 8);
     patchedNarcs++;
   }
 
+  if (didRelocate) {
+    if (appendCursor > hdrBuf.readUInt32LE(0x80)) {
+      hdrBuf.writeUInt32LE(appendCursor, 0x80);
+    }
+    hdrBuf.writeUInt16LE(ndsHeaderCrc16(hdrBuf), 0x15E);
+    fs.writeSync(fd, hdrBuf, 0, 0x200, 0);
+  }
+
   fs.closeSync(fd);
-  return { applied: patchedNarcs > 0, patchedNarcs };
+  return { applied: patchedNarcs > 0, patchedNarcs, didRelocate };
 }
