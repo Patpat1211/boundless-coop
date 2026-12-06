@@ -86,14 +86,14 @@ export class DualScreenRenderer {
     canvas.width = w;
     canvas.height = h;
     try {
-      // Zero-copy swapchain on iOS Metal (preserveDrawingBuffer: false, no depth/stencil)
+      // Zero-copy swapchain on iOS Metal with low-power GPU P-state (256x192 quad needs minimal GPU clock -> way cooler phone!)
       const gl = canvas.getContext('webgl2', {
         alpha: false,
         antialias: false,
         depth: false,
         stencil: false,
         preserveDrawingBuffer: false,
-        powerPreference: 'high-performance',
+        powerPreference: 'low-power',
         desynchronized: true
       });
       if (gl) {

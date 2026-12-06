@@ -69,7 +69,7 @@ final class LocalAppServer {
         self.listenFd = fd
         self.port = boundPort
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             while let self = self, self.listenFd == fd {
                 var cAddr = sockaddr_in()
                 var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -80,7 +80,7 @@ final class LocalAppServer {
                 var one: Int32 = 1
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                DispatchQueue.global(qos: .userInteractive).async {
+                DispatchQueue.global(qos: .userInitiated).async {
                     self.handleHttpClient(fd: cfd)
                 }
             }

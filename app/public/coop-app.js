@@ -598,7 +598,7 @@ function ensureAudioRunning() {
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor || !audioEnabled || document.hidden || appInBackground) return;
   if (!audioCtx) {
-    audioCtx = new AudioCtor({ latencyHint: 'interactive' });
+    audioCtx = new AudioCtor({ latencyHint: 'playback' });
     resetAudioBuffer();
     if (state.core) configureCoreAudio(state.core);
     audioCtx.addEventListener('statechange', () => {
@@ -667,7 +667,11 @@ function toggleAudio() {
   triggerHaptic('light');
   audioEnabled = !audioEnabled;
   resetAudioBuffer();
-  if (audioEnabled) ensureAudioRunning();
+  if (audioEnabled) {
+    ensureAudioRunning();
+  } else if (audioCtx && audioCtx.state === 'running') {
+    audioCtx.suspend().catch(() => {});
+  }
   syncAudioUi();
 }
 document.getElementById('btnAudio').addEventListener('click', toggleAudio);
@@ -1952,6 +1956,7 @@ let lastSentKey = '';
 let peerArrayCache = [];
 let peerCacheDirty = true;
 let hadRenderedPeers = false;
+let lastOverlayDrawKey = '';
 
 function clearSpriteOverlay() {
   try {
@@ -1959,12 +1964,33 @@ function clearSpriteOverlay() {
     ctx.clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
   } catch {}
   hadRenderedPeers = false;
+  lastOverlayDrawKey = '';
   peerArrayCache = [];
+}
+
+function drawRemoteOverlayIfChanged() {
+  if (state.peersMap.size > 0) {
+    if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
+    const loc = state.localOverworld;
+    let key = loc ? `${loc.valid ? 1 : 0}:${loc.zoneId}:${loc.worldX}:${loc.worldZ}:${loc.inBattle ? 1 : 0}` : 'none';
+    for (let i = 0; i < peerArrayCache.length; i++) {
+      const p = peerArrayCache[i];
+      const o = p.overworld;
+      key += o ? `|${p.playerId}:${o.zoneId}:${o.worldX}:${o.worldZ}:${o.dir}:${o.walkFrame}:${o.followerBtx}:${o.inBattle ? 1 : 0}` : `|${p.playerId}:-`;
+    }
+    if (key !== lastOverlayDrawKey) {
+      lastOverlayDrawKey = key;
+      renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
+      hadRenderedPeers = true;
+    }
+  } else if (hadRenderedPeers) {
+    clearSpriteOverlay();
+  }
 }
 
 function tickFrame(nowMs) {
   requestAnimationFrame(tickFrame);
-  if (!state.romLoaded || !state.core || state.loadingBusy || state.encounterPaused) {
+  if (document.hidden || appInBackground || !state.romLoaded || !state.core || state.loadingBusy || state.encounterPaused) {
     lastRafTime = nowMs;
     return;
   }
@@ -1975,15 +2001,6 @@ function tickFrame(nowMs) {
   frameAccumMs = Math.min(2 * DS_FRAME_MS, frameAccumMs + elapsed);
 
   if (frameAccumMs < DS_FRAME_MS - 0.5) {
-    if (!state.lockstep) {
-      if (state.peersMap.size > 0) {
-        if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
-        renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
-        hadRenderedPeers = true;
-      } else if (hadRenderedPeers) {
-        clearSpriteOverlay();
-      }
-    }
     return;
   }
 
@@ -2012,11 +2029,11 @@ function tickFrame(nowMs) {
     return;
   }
 
-  // At >= 2x speed, render software 3D/2D on every 2nd display tick (30Hz visual @ 2x-4x logic!)
-  // Cuts CPU 3D rasterizer load & iPhone A14 heat by ~50% so Fast-Forward stays blazing fast for hours!
-  const shouldRenderThisTick = (effSpeed <= 1) || ((frameCounter & 1) === 0);
-  // Dynamic wall-clock frame budget: leave thermal & GPU breathing room on iPhone 12 / Pro Max!
-  const frameBudgetMs = iosThermalLevel >= 2 ? 9.5 : (effSpeed > 1 ? 12.2 : 14.5);
+  // At >= 2x speed (or when iOS reports serious/critical heat), render software 3D/2D on every 2nd tick
+  // while keeping 100% full 60Hz game logic, audio & controls — cuts iPhone CPU heat significantly!
+  const shouldRenderThisTick = (effSpeed <= 1 && iosThermalLevel < 2) || ((frameCounter & 1) === 0);
+  // Dynamic wall-clock frame budget: leave thermal & GPU breathing room on iPhone!
+  const frameBudgetMs = iosThermalLevel >= 2 ? 9.0 : (effSpeed > 1 ? 12.2 : 14.5);
   const frameStart = performance.now();
 
   let rendered = false;
@@ -2046,24 +2063,18 @@ function tickFrame(nowMs) {
   }
 
   frameCounter++;
-  // Poll RAM at 20Hz only while in a Co-op room; 2Hz during offline Solo play (saves huge CPU!)
-  const pollStride = state.myPlayerId ? 3 : 30;
+  // Poll RAM at 15Hz only while in a Co-op room; 2Hz during offline Solo play (cuts CPU & heat!)
+  const pollStride = state.myPlayerId ? 4 : 30;
   if (frameCounter % pollStride === 0) {
     pollBw2Ram();
   }
-  if (state.peersMap.size > 0) {
-    if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
-    renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
-    hadRenderedPeers = true;
-  } else if (hadRenderedPeers) {
-    clearSpriteOverlay();
-  }
+  drawRemoteOverlayIfChanged();
 
-  // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
-  if (frameCounter % 4 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid && !state.lockstep) {
+  // Non-blocking delta-compressed Co-op Overworld broadcast (10Hz when moving, 0.5Hz when idle -> huge battery/heat savings!)
+  if (frameCounter % 6 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid && !state.lockstep) {
     const ow = state.localOverworld;
     const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.running ? 1 : 0}:${ow.gender}:${ow.followerBtx}:${ow.inBattle ? 1 : 0}:${state.gameDifficulty}:${state.gameBadges}`;
-    if (curKey !== lastSentKey || (frameCounter % 92 === 0)) {
+    if (curKey !== lastSentKey || (frameCounter % 120 === 0)) {
       lastSentKey = curKey;
       syncInFlight = true;
       fetch('/api/room/send', {
@@ -2439,7 +2450,7 @@ function buildDeterministicMergedRoster(msg) {
   return { rosterEntries, merged, pidToOwner, pidToName, saltedToOrigPid, playerMonPids, playerMergedSlots };
 }
 
-function buildPlayerInfoBytes(baseInfo40, playerName, gender) {
+function buildPlayerInfoBytes(baseInfo40, playerName, gender, trainerIdU32 = null) {
   const out = new Uint8Array(40);
   if (baseInfo40 && baseInfo40.length >= 40) out.set(baseInfo40.subarray(0, 40));
   const dv = new DataView(out.buffer);
@@ -2447,8 +2458,31 @@ function buildPlayerInfoBytes(baseInfo40, playerName, gender) {
   for (let i = 0; i < 8; i++) {
     dv.setUint16(i * 2, i < cleanName.length ? cleanName.charCodeAt(i) : 0xFFFF, true);
   }
+  if (trainerIdU32 !== null && trainerIdU32 !== undefined) {
+    dv.setUint32(0x10, trainerIdU32 >>> 0, true); // Preserve partner's real OT TID|SID!
+  }
   out[0x1D] = gender === 1 ? 1 : 0; // Verified BW2 PlayerInfo gender offset (0=Nate, 1=Rosa)
   return out;
+}
+
+function readMonOtTidSid(raw220) {
+  if (!raw220 || raw220.length < 220) return null;
+  const dv = new DataView(raw220.buffer, raw220.byteOffset, 220);
+  const parsed = readFullPartyMon(dv, 0);
+  return parsed ? (parsed.uView.getUint32(4, true) >>> 0) : null;
+}
+
+function stampInBattleHostOtForObedience(raw220, hostInfo40) {
+  if (!raw220 || raw220.length < 220 || !hostInfo40 || hostInfo40.length < 40) return raw220;
+  const copy = new Uint8Array(raw220);
+  const dv = new DataView(copy.buffer, copy.byteOffset, 220);
+  const parsed = readFullPartyMon(dv, 0);
+  if (!parsed) return raw220;
+  const infoDv = new DataView(hostInfo40.buffer, hostInfo40.byteOffset, 40);
+  parsed.uView.setUint32(4, infoDv.getUint32(0x10, true), true); // Host TID|SID
+  for (let i = 0; i < 8; i++) parsed.uView.setUint16(96 + i * 2, infoDv.getUint16(i * 2, true), true); // Host OT Name
+  writeFullPartyMon(dv, 0, parsed);
+  return copy;
 }
 
 function injectCoopTeamIntoLiveBattle(msg) {
@@ -2488,12 +2522,15 @@ function injectCoopTeamIntoLiveBattle(msg) {
     }
   }
 
+  const pInfo0Ptr = dv.getUint32(btl.btlSetupOff + 0x34, true);
+  const pInfo0Off = (pInfo0Ptr >= 0x02200000 && pInfo0Ptr < 0x023F0000) ? (pInfo0Ptr - 0x02000000) : 0x253AB8;
+  const origInfo0 = heap.slice(state.mainMemPtr + pInfo0Off, state.mainMemPtr + pInfo0Off + 40);
+
   if (isNativeMulti2P) {
     // 3A. TRUE NATIVE BW2 2-TRAINER MULTI-BATTLE (multiMode = 5: Client 0 + Client 2 vs Client 1!)
-    // Both real in-game 3D Trainers (Nate / Rosa) stand side-by-side and throw 1 Poké Ball each,
-    // with 100% separate private move/bag/party menus on each device!
-    const p1Entry = built.rosterEntries[0];
-    const p2Entry = built.rosterEntries[1];
+    // Strictly bind p1Entry to Initiator (Client 0) and p2Entry to Receiver (Client 2) even if roster order differs!
+    const p1Entry = built.rosterEntries.find(r => r.playerId === msg.initiatorId) || built.rosterEntries[0];
+    const p2Entry = built.rosterEntries.find(r => r.playerId !== p1Entry.playerId) || built.rosterEntries[1];
     const p1Mons = built.merged.filter(m => m.playerId === p1Entry.playerId).slice(0, 3);
     const p2Mons = built.merged.filter(m => m.playerId === p2Entry.playerId).slice(0, 3);
     if (!p1Mons.length || !p2Mons.length) return false;
@@ -2513,14 +2550,12 @@ function injectCoopTeamIntoLiveBattle(msg) {
       heap.set(p2Mons[i].raw220, state.mainMemPtr + freeOff + 8 + i * 220);
     }
 
-    const pInfo0Ptr = dv.getUint32(btl.btlSetupOff + 0x34, true);
-    const pInfo0Off = (pInfo0Ptr >= 0x02200000 && pInfo0Ptr < 0x023F0000) ? (pInfo0Ptr - 0x02000000) : 0x253AB8;
-    const origInfo0 = heap.slice(state.mainMemPtr + pInfo0Off, state.mainMemPtr + pInfo0Off + 40);
     const p1Gender = p1Entry.playerId === state.myPlayerId ? (state.localOverworld?.gender === 1 ? 1 : 0) : p1Entry.gender;
     const p2Gender = p2Entry.playerId === state.myPlayerId ? (state.localOverworld?.gender === 1 ? 1 : 0) : p2Entry.gender;
+    const p2TidSid = readMonOtTidSid(p2Mons[0]?.raw220);
     const info0Bytes = new Uint8Array(origInfo0);
     info0Bytes[0x1D] = p1Gender;
-    const info2Bytes = buildPlayerInfoBytes(origInfo0, p2Entry.name, p2Gender);
+    const info2Bytes = buildPlayerInfoBytes(origInfo0, p2Entry.name, p2Gender, p2TidSid);
 
     heap.set(info0Bytes, state.mainMemPtr + freeOff + 0x540);
     heap.set(info2Bytes, state.mainMemPtr + freeOff + 0x580);
@@ -2548,10 +2583,14 @@ function injectCoopTeamIntoLiveBattle(msg) {
       dv.setUint32(btl.btlSetupOff + 0x38, 0x02000000 + freeOff + 0x540, true);
     }
   } else {
-    // 3B. 3-Player Triple Battle Lockstep path
+    // 3B. 3-Player Triple Battle Lockstep path — temporarily match Host OT in-battle so teammates' mons ALWAYS obey!
     for (let i = 0; i < built.merged.length; i++) {
-      heap.set(built.merged[i].raw220, state.mainMemPtr + btl.party0Off + 8 + i * 220);
-      heap.set(built.merged[i].raw220, state.mainMemPtr + savePartyOff + 8 + i * 220);
+      const m = built.merged[i];
+      const battleRaw = (m.playerId !== state.myPlayerId)
+        ? stampInBattleHostOtForObedience(m.raw220, origInfo0)
+        : m.raw220;
+      heap.set(battleRaw, state.mainMemPtr + btl.party0Off + 8 + i * 220);
+      heap.set(battleRaw, state.mainMemPtr + savePartyOff + 8 + i * 220);
     }
     dv.setUint32(btl.party0Off + 4, built.merged.length, true);
     dv.setUint32(savePartyOff + 4, built.merged.length, true);
@@ -2635,9 +2674,19 @@ function restorePartyAfterCoopBattle() {
 
   // Rebuild pure independent party: your original Pokémon (updated from battle or bench) + newly caught Wild Pokémon!
   const restored = [];
+  let participatedAlive = 0;
+  let participatedTotal = 0;
   for (const orig of bk.origRawSlots) {
-    restored.push(updatedByPid.get(orig.pid) || orig.raw);
+    const upd = updatedByPid.get(orig.pid);
+    if (upd) {
+      participatedTotal++;
+      const uDv = new DataView(upd.buffer, upd.byteOffset, 220);
+      const pm = readFullPartyMon(uDv, 0);
+      if (pm && pm.sView.getUint16(6, true) > 0) participatedAlive++;
+    }
+    restored.push(upd || orig.raw);
   }
+  const battleOutcome = (participatedTotal > 0 && participatedAlive === 0 && maxExpGained === 0) ? 'LOSS' : 'WIN';
   for (const caught of newlyCaught) {
     if (restored.length < 6) restored.push(caught);
   }
@@ -2655,7 +2704,7 @@ function restorePartyAfterCoopBattle() {
   pollBw2Ram(true);
   noteGameSaveChanges(performance.now());
   if (finishedBattleId) {
-    sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: finishedBattleId, outcome: 'WIN', expGained: maxExpGained }).catch(() => {});
+    sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: finishedBattleId, outcome: battleOutcome, expGained: battleOutcome === 'LOSS' ? 0 : maxExpGained }).catch(() => {});
   }
 }
 
@@ -2744,6 +2793,9 @@ function createLockstepContext(msg, isInitiator) {
     running: false,
     // Native 2-Trainer Multi-Battle state (0-lag 60 FPS private menus + 4-byte action sync!)
     ov167Patched: false,
+    jitRestored: false,
+    pendingFinalExpGained: 0,
+    pendingFinalOutcome: null,
     clients: new Map(), // clientId (0|1|2) -> RAM base offset
     outSeq: { 0: 0, 1: 0, 2: 0 },
     inSeq: { 0: 0, 1: 0, 2: 0 },
@@ -3113,6 +3165,9 @@ function updateNativeMultiBanner(ls, modeKey, nowMs) {
   } else if (modeKey === 'MY_SWITCH') {
     text = '🔄 Chọn Pokémon thay thế!';
     cls = 'my-turn';
+  } else if (modeKey === 'SPECTATE_PARTNER') {
+    text = `👀 Xem ${ls.partnerName} tiếp tục chiến đấu...`;
+    cls = 'peer-turn';
   } else if (modeKey === 'WAIT_PARTNER') {
     const waited = ls.waitPartnerSinceMs ? (nowMs - ls.waitPartnerSinceMs) : 0;
     text = waited > 15000
@@ -3129,17 +3184,33 @@ function updateNativeMultiBanner(ls, modeKey, nowMs) {
   if (cls === 'my-turn') triggerHaptic('medium');
 }
 
+function hasAliveInNativeClient(dv, clientBase) {
+  if (clientBase === undefined) return true;
+  const partyPtr = dv.getUint32(clientBase + 0x120, true);
+  if (partyPtr < 0x02200000 || partyPtr >= 0x023F0000) return true;
+  const pOff = partyPtr - 0x02000000;
+  const cnt = Math.min(6, dv.getUint8(pOff + 24));
+  for (let i = 0; i < cnt; i++) {
+    const ppPtr = dv.getUint32(pOff + i * 4, true);
+    if (ppPtr < 0x02200000 || ppPtr >= 0x023F0000) continue;
+    if (dv.getUint16(ppPtr - 0x02000000 + 0x10, true) > 0) return true;
+  }
+  return cnt === 0;
+}
+
 function tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   const ls = state.lockstep;
   if (!ls || !ls.running || !state.core) return;
 
   // Run native 60 FPS DS frame directly with THIS player's own controls (100% private bottom screen!)
-  state.core._runFrame(1, combinedKeys, touchBit, tx, ty);
+  // Only pace 3D software rasterization to 30Hz if iOS reports serious/critical heat (full 60Hz logic & audio preserved!)
+  const doRender = (iosThermalLevel < 2 || (frameCounter & 1) === 0) ? 1 : 0;
+  state.core._runFrame(doRender, combinedKeys, touchBit, tx, ty);
   drainSpuIntoRingBuffer(1, false);
 
   const heap = syncCachedHeapViews();
   const dv = cachedRamDv;
-  if (cachedTopRgba && cachedBotRgba) {
+  if (doRender && cachedTopRgba && cachedBotRgba) {
     display.renderDualFrame(cachedTopRgba, cachedBotRgba);
   }
   if (!heap || !dv) return;
@@ -3160,7 +3231,7 @@ function tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   // Check if real 3D DS battle exited cleanly back to Overworld!
   if (ls.clients.size === 3 && dv.getUint16(OV167_BASE + 0xDE0, true) !== 0xE024) {
     state.wasInBattleOverlay = false;
-    finishCoopLockstepBattle();
+    finishCoopLockstepBattle(ls.pendingFinalExpGained || 0, ls.pendingFinalOutcome || null);
     return;
   }
   if (checkBattleOverlayEdge()) return;
@@ -3169,7 +3240,14 @@ function tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   if (ls.clients.size < 3) {
     if (ls.ov167Patched) {
       const found = scanAllNativeMultiClients(heap, dv);
-      if (found.size >= 3) ls.clients = found;
+      if (found.size >= 3) {
+        ls.clients = found;
+        // Now that OV167 setup patches have executed once, restore WASM JIT so battle runs much cooler on iPhone!
+        if (!ls.jitRestored) {
+          ls.jitRestored = true;
+          setDeterministicBattleCpu(false);
+        }
+      }
     }
     updateNativeMultiBanner(ls, 'INTRO', nowMs);
     frameCounter++;
@@ -3278,14 +3356,18 @@ function tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   // 7. Update clean non-blocking status pill
   const curMySeq = ls.prevSeq[ls.myClientId];
   const curMyFn = ls.prevFn[ls.myClientId];
-  if (curMySeq === 1 && curMyFn === PLAYER_SELECT_ACTION) {
+  const myHasAlive = hasAliveInNativeClient(dv, myB);
+  if (curMySeq === 1 && curMyFn === PLAYER_SELECT_ACTION && myHasAlive) {
     ls.sawFirstMenu = true;
     ls.waitPartnerSinceMs = 0;
     updateNativeMultiBanner(ls, 'MY_MOVE', nowMs);
-  } else if (curMySeq === 1 && (curMyFn === PLAYER_SELECT_FAINT || curMyFn === PLAYER_SELECT_CHANGE)) {
+  } else if (curMySeq === 1 && (curMyFn === PLAYER_SELECT_FAINT || curMyFn === PLAYER_SELECT_CHANGE) && myHasAlive) {
     ls.sawFirstMenu = true;
     ls.waitPartnerSinceMs = 0;
     updateNativeMultiBanner(ls, 'MY_SWITCH', nowMs);
+  } else if (ls.sawFirstMenu && !myHasAlive) {
+    ls.waitPartnerSinceMs = 0;
+    updateNativeMultiBanner(ls, 'SPECTATE_PARTNER', nowMs);
   } else if (ls.remWaitingKind) {
     if (!ls.waitPartnerSinceMs) ls.waitPartnerSinceMs = nowMs;
     updateNativeMultiBanner(ls, 'WAIT_PARTNER', nowMs);
@@ -3632,7 +3714,21 @@ async function finalizeGuestBattleSnapshot(ls, endMsg = null) {
   }
 }
 
-function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates, expGained = 0) {
+function restoreOriginalOtFields(updatedRaw220, origRaw220) {
+  if (!updatedRaw220 || !origRaw220 || updatedRaw220.length < 220 || origRaw220.length < 220) return updatedRaw220;
+  const copy = new Uint8Array(updatedRaw220);
+  const dstDv = new DataView(copy.buffer, copy.byteOffset, 220);
+  const srcDv = new DataView(origRaw220.buffer, origRaw220.byteOffset, 220);
+  const pDst = readFullPartyMon(dstDv, 0);
+  const pSrc = readFullPartyMon(srcDv, 0);
+  if (!pDst || !pSrc) return updatedRaw220;
+  pDst.uView.setUint32(4, pSrc.uView.getUint32(4, true), true); // Original OT TID|SID
+  for (let i = 0; i < 8; i++) pDst.uView.setUint16(96 + i * 2, pSrc.uView.getUint16(96 + i * 2, true), true); // Original OT Name
+  writeFullPartyMon(dstDv, 0, pDst);
+  return copy;
+}
+
+function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates, expGained = 0, outcome = null) {
   if (!ls || ls.isInitiator || !state.core) return;
 
   // 1. Collect Guest's updated 220-byte Pokémon structs (real HP, PP, Status, Item, & EXP!)
@@ -3673,28 +3769,48 @@ function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates, expGain
 
   // 3. Apply Guest's real post-battle Pokémon updates (HP, PP, Status + shared EXP with Level Cap!) into Guest's SaveParty!
   let appliedExp = false;
+  const allowExp = outcome !== 'LOSS' && expGained > 0;
   if (applyBattlePartyUpdates && ls.guestSavePartyOff !== null && ls.guestOrigSlots) {
     const heap = syncCachedHeapViews();
     const dv = cachedRamDv;
     if (heap && dv) {
+      let aliveAfterRestore = 0;
+      let firstNonEggSlot = -1;
       for (let i = 0; i < ls.guestOrigSlots.length && i < 6; i++) {
         const orig = ls.guestOrigSlots[i];
-        const nextBytes = updatedByPid.get(orig.pid) || orig.raw;
+        const rawUpdated = updatedByPid.get(orig.pid);
+        const nextBytes = rawUpdated
+          ? (ls.nativeMulti ? rawUpdated : restoreOriginalOtFields(rawUpdated, orig.raw))
+          : orig.raw;
         const dstOff = ls.guestSavePartyOff + 8 + i * 220;
         heap.set(nextBytes, state.mainMemPtr + dstOff);
-        if (ls.nativeMulti && expGained > 0 && updatedByPid.has(orig.pid)) {
-          const parsed = readFullPartyMon(dv, dstOff);
-          if (parsed && awardBattleExpToPartyMon(parsed, expGained, state.activeLevelCap)) {
-            writeFullPartyMon(dv, dstOff, parsed);
-            appliedExp = true;
+        const parsed = readFullPartyMon(dv, dstOff);
+        if (parsed) {
+          const isEgg = ((parsed.uView.getUint32(48, true) >>> 30) & 1) !== 0;
+          if (!isEgg && firstNonEggSlot < 0) firstNonEggSlot = i;
+          if (ls.nativeMulti && allowExp && updatedByPid.has(orig.pid)) {
+            if (awardBattleExpToPartyMon(parsed, expGained, state.activeLevelCap)) {
+              writeFullPartyMon(dv, dstOff, parsed);
+              appliedExp = true;
+            }
           }
+          if (!isEgg && parsed.sView.getUint16(6, true) > 0) aliveAfterRestore++;
+        }
+      }
+      // Full wipeout safety guard: NEVER leave Guest walking in Overworld with 0 living Pokémon (would blackout-crash)!
+      if (aliveAfterRestore === 0 && firstNonEggSlot >= 0) {
+        const dstOff = ls.guestSavePartyOff + 8 + firstNonEggSlot * 220;
+        const parsed = readFullPartyMon(dv, dstOff);
+        if (parsed) {
+          parsed.sView.setUint16(6, 1, true); // Survive with 1 HP so Guest can safely heal at Pokémon Center
+          writeFullPartyMon(dv, dstOff, parsed);
         }
       }
       dv.setUint32(ls.guestSavePartyOff + 4, ls.guestOrigSlots.length, true);
     }
   }
 
-  if (applyBattlePartyUpdates && ls.nativeMulti && !appliedExp && ls.guestSavePartyOff !== null) {
+  if (applyBattlePartyUpdates && ls.nativeMulti && !appliedExp && outcome !== 'LOSS' && ls.guestSavePartyOff !== null) {
     state.lastGuestBattleRestore = {
       battleId: ls.battleId,
       savePartyOff: ls.guestSavePartyOff,
@@ -3706,7 +3822,7 @@ function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates, expGain
   }
 }
 
-function finishCoopLockstepBattle(expGained = 0) {
+function finishCoopLockstepBattle(expGained = 0, outcome = null) {
   const ls = state.lockstep;
   if (!ls) return;
   state.lockstep = null;
@@ -3721,15 +3837,20 @@ function finishCoopLockstepBattle(expGained = 0) {
       restorePartyAfterCoopBattle();
     } else {
       state.activeBattle = null;
-      sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: ls.battleId, outcome: 'WIN', expGained: 0 }).catch(() => {});
+      sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: ls.battleId, outcome: outcome || 'WIN', expGained: 0 }).catch(() => {});
     }
   } else {
-    restoreGuestOverworldWithBattleExp(ls, true, expGained);
+    restoreGuestOverworldWithBattleExp(ls, true, expGained, outcome);
     state.activeBattle = null;
     pollBw2Ram(true);
     noteGameSaveChanges(performance.now());
     flushGameSave();
-    setGameSaveStatus('🏆 Trận Co-op kết thúc! Đã cập nhật EXP, HP & PP cho đội của bạn.');
+    if (ls.pendingFinalReceipt) {
+      commitBattleResultToIndependentSave(ls.battleId, ls.pendingFinalReceipt);
+    }
+    setGameSaveStatus(outcome === 'LOSS'
+      ? '🏥 Trận Co-op thất bại! Đội của bạn đã quay về an toàn (1 HP).'
+      : '🏆 Trận Co-op kết thúc! Đã cập nhật EXP, HP & PP cho đội của bạn.');
   }
   lastRafTime = 0;
   frameAccumMs = 0;
@@ -3943,12 +4064,21 @@ function handleP2pMessage(type, msg) {
     }
   } else if (type === 'BATTLE_FINAL_RESULT') {
     const expGained = Number(msg.expGained || msg.perPlayerReceipts?.[state.myPlayerId]?.expGained || 0);
+    const outcome = msg.outcome || msg.perPlayerReceipts?.[state.myPlayerId]?.outcome || 'WIN';
     if (state.lockstep) {
-      finishCoopLockstepBattle(expGained);
+      if (state.lockstep.nativeMulti && !state.lockstep.isInitiator) {
+        // Let Receiver finish reading Victory/Level-up animation smoothly; apply EXP & commit save on natural OV167 exit!
+        state.lockstep.pendingFinalExpGained = outcome === 'LOSS' ? 0 : expGained;
+        state.lockstep.pendingFinalOutcome = outcome;
+        state.lockstep.pendingFinalReceipt = msg.perPlayerReceipts?.[state.myPlayerId] || null;
+        return;
+      } else {
+        finishCoopLockstepBattle(expGained, outcome);
+      }
     } else {
       // If Receiver already exited battle 100ms before BATTLE_FINAL_RESULT brought expGained, apply EXP once now!
       const gr = state.lastGuestBattleRestore;
-      if (gr && !gr.expApplied && gr.battleId === msg.battleId && expGained > 0 && state.core) {
+      if (gr && !gr.expApplied && gr.battleId === msg.battleId && outcome !== 'LOSS' && expGained > 0 && state.core) {
         gr.expApplied = true;
         const heap = syncCachedHeapViews();
         const dv = cachedRamDv;
@@ -4100,7 +4230,11 @@ function refreshAudioAfterVisibilityChange() {
   resetAudioBuffer();
   lastRafTime = 0;
   frameAccumMs = 0;
-  if (audioCtx) ensureAudioRunning();
+  if (document.hidden || appInBackground) {
+    if (audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
+  } else if (audioCtx && audioEnabled) {
+    ensureAudioRunning();
+  }
 }
 
 document.addEventListener('visibilitychange', () => {

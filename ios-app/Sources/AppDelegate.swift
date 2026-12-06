@@ -213,6 +213,7 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate, WKNa
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         self.webView.suppressSelectionGestures(in: self.webView)
+        onThermalStateChanged()
     }
 
     func setTextInputEditing(_ editing: Bool) {
