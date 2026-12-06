@@ -554,7 +554,8 @@ enum RomAndSaveUtils {
             var fat = fh.readData(ofLength: fatSize)
             let paths = resolveNitroPaths(fnt: fnt)
             let fatCount = fat.count / 8
-            let fileSize = Int((try? FileManager.default.attributesOfItem(atPath: romURL.path)[.size] as? UInt64) ?? 0)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: romURL.path)
+            let fileSize = Int((attrs?[.size] as? UInt64) ?? 0)
 
             func maxCap(_ fid: Int, _ oldStart: Int, _ oldEnd: Int) -> Int {
                 var nextStart = fileSize

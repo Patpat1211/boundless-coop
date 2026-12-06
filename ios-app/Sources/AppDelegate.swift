@@ -85,11 +85,12 @@ final class GameWebView: WKWebView {
         return super.canPerformAction(action, withSender: sender)
     }
 
-    @available(iOS 16.0, *)
     override func buildMenu(with builder: UIMenuBuilder) {
         if !isEditingTextInput {
-            builder.remove(menu: .lookup)
-            builder.remove(menu: .share)
+            if #available(iOS 16.0, *) {
+                builder.remove(menu: .lookup)
+                builder.remove(menu: .share)
+            }
             builder.remove(menu: .standardEdit)
             builder.remove(menu: .replace)
             builder.remove(menu: .format)
