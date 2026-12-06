@@ -41,6 +41,7 @@ final class NativeCoopCoordinator: NSObject {
     private var activeBattle: [String: Any]?
     private var battleSelections: [String: [String: Any]] = [:]
     private var battleStageLoaded: Set<String> = []
+    private var battleLockstepReady: Set<String> = []
     private var battleTurnCommands: [Int: [String: [String: Any]]] = [:]
     private var capturedWildSlots: Set<Int> = []
     private var saveCommits: Set<String> = []
@@ -285,6 +286,23 @@ final class NativeCoopCoordinator: NSObject {
             if var m = members[pid], m.fd == fd {
                 m.connected = false
                 members[pid] = m
+                if let b = activeBattle,
+                   let bId = b["battleId"] as? String,
+                   let parts = b["participants"] as? [String],
+                   parts.contains(pid) {
+                    for p in parts where p != pid {
+                        if let other = members[p], other.connected && other.fd >= 0 {
+                            writeJson(fd: other.fd, [
+                                "type": "BATTLE_SAFE_ABORT",
+                                "battleId": bId,
+                                "code": "PEER_DISCONNECTED",
+                                "message": "\(m.name) bị mất kết nối giữa trận."
+                            ])
+                        }
+                    }
+                    activeBattle = nil
+                    battleLockstepReady = []
+                }
                 let snap = serializeRoomUnlocked()
                 broadcastUnlocked(["type": "ROOM_SNAPSHOT", "reason": "player_disconnected", "room": snap])
             }
@@ -462,9 +480,10 @@ final class NativeCoopCoordinator: NSObject {
                 let bId = "BTL-" + UUID().uuidString.prefix(8).uppercased()
                 let enc = (inv["encounter"] as? [String: Any]) ?? [:]
                 let diff = (inv["difficulty"] as? String) ?? "Normal"
-                activeBattle = ["battleId": bId, "phase": "TEAM_SELECT", "mode": mode, "maxSlotsPerPlayer": maxSlots, "participants": parts, "encounter": enc, "difficulty": diff, "turn": 1]
+                activeBattle = ["battleId": bId, "initiatorId": initId, "phase": "TEAM_SELECT", "mode": mode, "maxSlotsPerPlayer": maxSlots, "participants": parts, "encounter": enc, "difficulty": diff, "turn": 1]
                 battleSelections = [:]
                 battleStageLoaded = []
+                battleLockstepReady = []
                 battleTurnCommands = [:]
                 capturedWildSlots = []
                 saveCommits = []
@@ -523,10 +542,12 @@ final class NativeCoopCoordinator: NSObject {
                         writeJson(fd: m.fd, [
                             "type": "BATTLE_LOAD_STAGE",
                             "battleId": bId,
+                            "initiatorId": (b["initiatorId"] as? String) ?? (parts.first ?? ""),
                             "mode": mMode,
                             "rngSeed": rngSeed,
                             "difficulty": diff,
                             "encounter": enc,
+                            "participants": parts.enumerated().map { ["playerId": $0.element, "name": members[$0.element]?.name ?? "", "fieldPosition": $0.offset] },
                             "roster": roster
                         ])
                     }
@@ -616,6 +637,57 @@ final class NativeCoopCoordinator: NSObject {
                     }
                 }
             }
+
+        case "BATTLE_SNAPSHOT_BEGIN", "BATTLE_SNAPSHOT_CHUNK", "BATTLE_SNAPSHOT_END", "BATTLE_INPUT_SLICE":
+            guard let b = activeBattle,
+                  let bId = b["battleId"] as? String,
+                  (msg["battleId"] as? String) == bId,
+                  let parts = b["participants"] as? [String],
+                  parts.contains(pid) else { return }
+            var fwd = msg
+            fwd["fromPlayerId"] = pid
+            for p in parts where p != pid {
+                if let m = members[p], m.connected && m.fd >= 0 {
+                    writeJson(fd: m.fd, fwd)
+                }
+            }
+
+        case "BATTLE_LOCKSTEP_READY":
+            guard let b = activeBattle,
+                  let bId = b["battleId"] as? String,
+                  (msg["battleId"] as? String) == bId,
+                  let parts = b["participants"] as? [String],
+                  parts.contains(pid) else { return }
+            battleLockstepReady.insert(pid)
+            if parts.allSatisfy({ battleLockstepReady.contains($0) }) {
+                for p in parts {
+                    if let m = members[p], m.connected && m.fd >= 0 {
+                        writeJson(fd: m.fd, [
+                            "type": "BATTLE_LOCKSTEP_GO",
+                            "battleId": bId,
+                            "participants": parts
+                        ])
+                    }
+                }
+            }
+
+        case "BATTLE_LOCKSTEP_ABORT":
+            guard let b = activeBattle,
+                  let bId = b["battleId"] as? String,
+                  let parts = b["participants"] as? [String],
+                  parts.contains(pid) else { return }
+            for p in parts where p != pid {
+                if let m = members[p], m.connected && m.fd >= 0 {
+                    writeJson(fd: m.fd, [
+                        "type": "BATTLE_SAFE_ABORT",
+                        "battleId": bId,
+                        "code": "PEER_ENDED",
+                        "message": "\(sender.name) đã rời khỏi chế độ đồng bộ trận đấu."
+                    ])
+                }
+            }
+            activeBattle = nil
+            battleLockstepReady = []
 
         case "BATTLE_CLIENT_FINISH":
             // Real 3D DS battle finished natively inside emulator! Commit independent save receipt.

@@ -101,6 +101,74 @@ export async function startDesktopAppInstance(opts = {}) {
   }
 
   let cachedRomInfo = null;
+  let cachedSpriteIdx = null;
+  function readDesktopOverworldBtx(btxIndex) {
+    if (!Number.isInteger(btxIndex) || btxIndex < 0 || btxIndex > 5000) return null;
+    const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
+    if (!rootFiles.length) return null;
+    const srcRom = path.join(ROOT_DIR, rootFiles[0]);
+    if (!cachedSpriteIdx || cachedSpriteIdx.romPath !== srcRom) {
+      const fd = fs.openSync(srcRom, 'r');
+      try {
+        const hdr = Buffer.alloc(0x200);
+        fs.readSync(fd, hdr, 0, 0x200, 0);
+        const fntOff = hdr.readUInt32LE(0x40), fntSz = hdr.readUInt32LE(0x44);
+        const fatOff = hdr.readUInt32LE(0x48), fatSz = hdr.readUInt32LE(0x4C);
+        const fnt = Buffer.alloc(fntSz), fat = Buffer.alloc(fatSz);
+        fs.readSync(fd, fnt, 0, fntSz, fntOff);
+        fs.readSync(fd, fat, 0, fatSz, fatOff);
+        // Resolve NitroFS a/0/4/8
+        const totalDirs = fnt.readUInt16LE(6);
+        const dirs = new Map();
+        for (let i = 0; i < totalDirs; i++) {
+          dirs.set(0xF000 + i, { subOff: fnt.readUInt32LE(i * 8), firstId: fnt.readUInt16LE(i * 8 + 4), name: '', children: [], files: [] });
+        }
+        for (const d of dirs.values()) {
+          let p = d.subOff, fid = d.firstId;
+          while (p < fnt.length) {
+            const tl = fnt[p++]; if (tl === 0) break;
+            const isDir = (tl & 0x80) !== 0, len = tl & 0x7F;
+            const name = fnt.subarray(p, p + len).toString('ascii'); p += len;
+            if (isDir) {
+              const sid = fnt.readUInt16LE(p); p += 2;
+              if (dirs.has(sid)) { dirs.get(sid).name = name; d.children.push(sid); }
+            } else { d.files.push([name, fid++]); }
+          }
+        }
+        let targetFid = -1;
+        const walk = (id, pref) => {
+          const d = dirs.get(id); if (!d) return;
+          const cur = d.name ? (pref ? `${pref}/${d.name}` : d.name) : pref;
+          for (const [fn, fid] of d.files) { if ((cur ? `${cur}/${fn}` : fn) === 'a/0/4/8') targetFid = fid; }
+          for (const cid of d.children) walk(cid, cur);
+        };
+        walk(0xF000, '');
+        if (targetFid < 0) return null;
+        const narcStart = fat.readUInt32LE(targetFid * 8);
+        const nh = Buffer.alloc(28);
+        fs.readSync(fd, nh, 0, 28, narcStart);
+        const btafSize = nh.readUInt32LE(0x14), count = nh.readUInt32LE(0x18);
+        const btaf = Buffer.alloc(count * 8);
+        fs.readSync(fd, btaf, 0, count * 8, narcStart + 0x1C);
+        const btnfHdr = Buffer.alloc(8);
+        const btnfOff = narcStart + 0x10 + btafSize;
+        fs.readSync(fd, btnfHdr, 0, 8, btnfOff);
+        const gmifDataBase = btnfOff + btnfHdr.readUInt32LE(4) + 8;
+        cachedSpriteIdx = { romPath: srcRom, gmifDataBase, count, btaf };
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    if (btxIndex >= cachedSpriteIdx.count) return null;
+    const s = cachedSpriteIdx.btaf.readUInt32LE(btxIndex * 8);
+    const e = cachedSpriteIdx.btaf.readUInt32LE(btxIndex * 8 + 4);
+    if (e <= s || (e - s) > 262144) return null;
+    const out = Buffer.allocUnsafe(e - s);
+    const fd = fs.openSync(cachedSpriteIdx.romPath, 'r');
+    fs.readSync(fd, out, 0, e - s, cachedSpriteIdx.gmifDataBase + s);
+    fs.closeSync(fd);
+    return out;
+  }
   function resolveDesktopRom(useRaw = false, useVi = true) {
     const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
     if (!rootFiles.length) return null;
@@ -224,6 +292,23 @@ export async function startDesktopAppInstance(opts = {}) {
       fs.closeSync(fd);
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
       res.end(buf);
+      return;
+    }
+
+    if (url.pathname === '/api/rom-sprite' && req.method === 'GET') {
+      const btx = Number(url.searchParams.get('btx') ?? -1);
+      const data = readDesktopOverworldBtx(btx);
+      if (!data) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': data.length,
+        'Cache-Control': 'public, max-age=86400'
+      });
+      res.end(data);
       return;
     }
 

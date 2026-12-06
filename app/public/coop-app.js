@@ -1,6 +1,6 @@
 import createDesmume from '/core/nds.js';
 import { DualScreenRenderer } from './shader-display.js';
-import { renderRemotePlayersOverlay } from './trainer-sprites.js';
+import { renderRemotePlayersOverlay, warmTrainerBtxCache } from './trainer-sprites.js';
 import { SPECIES_NAMES, TRAINER_NAMES, ZONE_NAMES_STATIC } from './game-data.js';
 
 const KEY_BITS = {
@@ -120,6 +120,7 @@ const state = {
   encounterPaused: false,
   pendingEncounter: null,
   coopBattleBackup: null,
+  lockstep: null,
   autoCoopPrompt: true,
   prevWorldX: null,
   prevWorldZ: null,
@@ -1115,6 +1116,7 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
     state.mainMemPtr = core._getSymbol(7) >>> 0;
     state.partyRamOff = null;
     state.romLoaded = true;
+    warmTrainerBtxCache();
 
     applyActiveActionReplayCheats();
     document.getElementById('homeHubOverlay').classList.add('fade-out');
@@ -1154,6 +1156,7 @@ async function handleBrowserPickedRom(file) {
     state.mainMemPtr = core._getSymbol(7) >>> 0;
     state.partyRamOff = null;
     state.romLoaded = true;
+    warmTrainerBtxCache();
 
     applyActiveActionReplayCheats();
     document.getElementById('homeHubOverlay').classList.add('fade-out');
@@ -1784,6 +1787,10 @@ function pollBw2Ram(forceParty = false) {
 
   const inBattleOverlay = valid && ov36Word === OV36_BATTLE_MAGIC;
   const placeName = state.zoneNames[zoneId] || ZONE_NAMES_STATIC[zoneId] || `Zone ${zoneId}`;
+  const gender = valid && dv.getUint8(0x253AB4 + 0x21) === 1 ? 1 : 0;
+  const rawFollowerBtx = valid ? dv.getUint16(0x20F356, true) : 0;
+  const followerBtx = (rawFollowerBtx >= 355 && rawFollowerBtx < 4999) ? rawFollowerBtx : 0;
+  const running = moving && ((((state.kbKeysMask | state.padKeysMask) & KEY_BITS.B) !== 0) || !!prefs.autoRun);
 
   state.localOverworld = {
     valid,
@@ -1796,6 +1803,9 @@ function pollBw2Ram(forceParty = false) {
     worldZ: Number(worldZ.toFixed(3)),
     dir: state.lastDir,
     moving,
+    running,
+    gender,
+    followerBtx,
     walkFrame: state.walkFrame,
     inBattle: inBattleOverlay || !!state.activeBattle
   };
@@ -1844,7 +1854,7 @@ function checkBattleOverlayEdge() {
   // Rising edge: DS game JUST loaded Battle Overlay 36 with live BtlSetup in RAM!
   if (!state.wasInBattleOverlay && inBattleNow) {
     state.wasInBattleOverlay = true;
-    if (state.myPlayerId && state.autoCoopPrompt && !state.activeBattle && !state.coopBattleBackup && state.peersMap.size > 0) {
+    if (state.myPlayerId && state.autoCoopPrompt && !state.activeBattle && !state.coopBattleBackup && !state.lockstep && state.peersMap.size > 0) {
       pollBw2Ram(true);
       const btlInfo = scanLiveBtlSetup(heap, dv);
       if (btlInfo) {
@@ -1859,7 +1869,9 @@ function checkBattleOverlayEdge() {
     // Falling edge: Real 3D DS battle just finished and returned to Overworld!
     state.wasInBattleOverlay = false;
     state.pendingEncounter = null;
-    if (state.coopBattleBackup) {
+    if (state.lockstep) {
+      finishCoopLockstepBattle();
+    } else if (state.coopBattleBackup) {
       restorePartyAfterCoopBattle();
     }
   }
@@ -1911,6 +1923,12 @@ function tickFrame(nowMs) {
   const tx = state.touchX;
   const ty = state.touchY;
 
+  // True 2-Device / 3-Device Synchronized 3D Lockstep Battle Path!
+  if (state.lockstep && state.lockstep.running) {
+    tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs);
+    return;
+  }
+
   // At >= 2x speed, render software 3D/2D on every 2nd display tick (30Hz visual @ 2x-4x logic!)
   // Cuts CPU 3D rasterizer load & iPhone A14 heat by ~50% so Fast-Forward stays blazing fast for hours!
   const shouldRenderThisTick = (effSpeed <= 1) || ((frameCounter & 1) === 0);
@@ -1956,9 +1974,9 @@ function tickFrame(nowMs) {
   }
 
   // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
-  if (frameCounter % 4 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid) {
+  if (frameCounter % 4 === 0 && !syncInFlight && state.myPlayerId && state.localOverworld?.valid && !state.lockstep) {
     const ow = state.localOverworld;
-    const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.inBattle ? 1 : 0}:${state.gameDifficulty}:${state.gameBadges}`;
+    const curKey = `${ow.zoneId}:${ow.worldX}:${ow.worldZ}:${ow.dir}:${ow.moving ? 1 : 0}:${ow.running ? 1 : 0}:${ow.gender}:${ow.followerBtx}:${ow.inBattle ? 1 : 0}:${state.gameDifficulty}:${state.gameBadges}`;
     if (curKey !== lastSentKey || (frameCounter % 92 === 0)) {
       lastSentKey = curKey;
       syncInFlight = true;
@@ -2093,6 +2111,7 @@ function applyWelcome(welcome) {
 }
 
 function resetRoomUi() {
+  if (state.lockstep) abortCoopLockstepAndRestore(null);
   state.myPlayerId = null;
   state.roomState = null;
   state.peersMap.clear();
@@ -2191,6 +2210,7 @@ function resumeIntoSoloBattle() {
   state.encounterPaused = false;
   lastRafTime = 0;
   frameAccumMs = 0;
+  applyActiveActionReplayCheats();
 }
 
 document.getElementById('btnEncSolo').addEventListener('click', () => {
@@ -2368,8 +2388,520 @@ function restorePartyAfterCoopBattle() {
   }
 }
 
+// ================= TRUE 2-DEVICE / 3-DEVICE SYNCHRONIZED 3D LOCKSTEP CO-OP BATTLE =================
+const LOCKSTEP_SLICE_FRAMES = 4;   // 4 DS frames per slice (~67ms, 15 tiny packets/sec)
+const LOCKSTEP_LEAD_SLICES = 2;    // 2-slice (8 frame = 133ms) jitter buffer for 60 FPS Wi-Fi/VPN smoothness
+const SNAPSHOT_CHUNK_BYTES = 65536; // 64 KB binary chunks (~87 KB base64 JSON line)
+const BTL_CLIENT_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x63, 0x6C, 0x69, 0x65, 0x6E, 0x74, 0x2E, 0x63, 0x00]; // "btl_client.c\0"
+
+async function compressStateBytes(rawU8) {
+  if (typeof CompressionStream === 'undefined') {
+    return { bytes: rawU8, compressed: false };
+  }
+  try {
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    writer.write(rawU8);
+    writer.close();
+    const ab = await new Response(cs.readable).arrayBuffer();
+    return { bytes: new Uint8Array(ab), compressed: true };
+  } catch {
+    return { bytes: rawU8, compressed: false };
+  }
+}
+
+async function decompressStateBytes(dataU8, compressed) {
+  if (!compressed) return dataU8;
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  writer.write(dataU8);
+  writer.close();
+  const ab = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+function createLockstepContext(msg, isInitiator) {
+  const rosterEntries = Object.entries(msg.roster || {})
+    .map(([pid, info]) => ({
+      playerId: pid,
+      fieldPosition: info.fieldPosition ?? 0,
+      name: info.name || pid,
+      party: info.party || []
+    }))
+    .sort((a, b) => a.fieldPosition - b.fieldPosition);
+
+  const participants = rosterEntries.map(r => r.playerId);
+  const playerNames = new Map(rosterEntries.map(r => [r.playerId, r.name]));
+  const playerMonPids = new Map();
+  const slotLeadNames = new Map();
+  for (const r of rosterEntries) {
+    const pidSet = new Set();
+    for (const m of r.party) {
+      if (m?.pid !== undefined) pidSet.add(m.pid >>> 0);
+    }
+    playerMonPids.set(r.playerId, pidSet);
+    slotLeadNames.set(r.fieldPosition, r.party[0]?.nickname || r.party[0]?.speciesName || 'Pokémon');
+  }
+
+  return {
+    battleId: msg.battleId,
+    initiatorId: msg.initiatorId || participants[0],
+    isInitiator,
+    mode: msg.mode || 'DOUBLE_2P',
+    participants,
+    playerNames,
+    playerMonPids,
+    slotLeadNames,
+    running: false,
+    execSlice: 0,
+    execSub: 0,
+    nextSendSlice: 0,
+    slices: new Map(), // sliceId -> Map<playerId, Array<[k,t,x,y]>>
+    latchedKeys: 0,
+    latchedTouch: 0,
+    latchedTx: 0,
+    latchedTy: 0,
+    btlClientBase: -1,
+    lastBannerKey: '',
+    lastOwnerPid: null,
+    // Guest-only snapshot to restore Guest back to their own world with updated EXP/HP/PP/Level!
+    guestPreBattleState: null,
+    guestSavePartyOff: null,
+    guestOrigSlots: null,
+    guestOwnPids: null,
+    recvMeta: null,
+    recvChunks: null,
+    recvCount: 0
+  };
+}
+
+function storeLockstepSlice(ls, playerId, sliceId, frames) {
+  if (!ls || sliceId < ls.execSlice - 1) return;
+  let map = ls.slices.get(sliceId);
+  if (!map) {
+    map = new Map();
+    ls.slices.set(sliceId, map);
+  }
+  map.set(playerId, frames);
+}
+
+function scanBtlClientBase(heap) {
+  const ramStart = state.mainMemPtr;
+  for (let off = 0x240000; off < 0x3C0000; off++) {
+    if (heap[ramStart + off] !== 0x62) continue;
+    let match = true;
+    for (let k = 1; k < BTL_CLIENT_TAG.length; k++) {
+      if (heap[ramStart + off + k] !== BTL_CLIENT_TAG[k]) { match = false; break; }
+    }
+    if (match) return off + 0x18;
+  }
+  return -1;
+}
+
+function hasAliveMonForPlayer(dv, savePartyOff, pidSet) {
+  if (savePartyOff === null || !pidSet || pidSet.size === 0) return true;
+  const cnt = Math.min(6, dv.getUint32(savePartyOff + 4, true));
+  for (let s = 0; s < cnt; s++) {
+    const off = savePartyOff + 8 + s * 220;
+    const pid = dv.getUint32(off, true) >>> 0;
+    if (!pidSet.has(pid)) continue;
+    const mon = readFullPartyMon(dv, off);
+    if (mon && mon.sView.getUint16(6, true) > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministically determines WHICH participant controls DS input on the current frame,
+ * evaluated identically on BOTH devices from bit-identical BW2 Battle RAM (btl_client.c[0]).
+ */
+function getDeterministicBattleInputOwner(heap, dv, ls) {
+  if (ls.btlClientBase < 0) {
+    ls.btlClientBase = scanBtlClientBase(heap);
+  }
+  const base = ls.btlClientBase;
+  if (base < 0 || base + 0x150 >= 4 * 1024 * 1024) {
+    return { selecting: false, slot: -1, ownerPid: ls.initiatorId };
+  }
+
+  const numActive = dv.getUint8(base + 0x124);
+  const curSlot = dv.getUint8(base + 0x125);
+  const ui140 = dv.getUint8(base + 0x140);
+  const ui144 = dv.getUint8(base + 0x144);
+
+  // Verified Boundless Black 2 btl_client.c[0] state machine:
+  // ui140 === 1 && ui144 === 1 && curSlot < numActive => actively selecting Fight/Bag/Pokemon/Move/Target for curSlot!
+  if (ui140 === 1 && ui144 === 1 && numActive >= 1 && numActive <= 3 && curSlot < numActive) {
+    let ownerPid = ls.participants[curSlot % ls.participants.length] || ls.initiatorId;
+    // Edge case: if a teammate has 0 living Pokémon remaining, fall back to a teammate with living Pokémon
+    const saveOff = locateSavePartyOff(dv);
+    if (!hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(ownerPid))) {
+      for (const pid of ls.participants) {
+        if (hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(pid))) {
+          ownerPid = pid;
+          break;
+        }
+      }
+    }
+    return { selecting: true, slot: curSlot, ownerPid };
+  }
+
+  // Fainted replacement switch-in screen (ui140 === 1 && ui144 === 2): give control to the player whose front slot fainted
+  if (ui140 === 1 && ui144 === 2 && numActive >= 1 && numActive <= 3) {
+    const saveOff = locateSavePartyOff(dv);
+    if (saveOff !== null) {
+      for (let s = 0; s < Math.min(numActive, ls.participants.length); s++) {
+        const m = readFullPartyMon(dv, saveOff + 8 + s * 220);
+        if (m && m.sView.getUint16(6, true) === 0) {
+          const faintOwner = ls.participants[s];
+          if (hasAliveMonForPlayer(dv, saveOff, ls.playerMonPids.get(faintOwner))) {
+            return { selecting: true, slot: s, ownerPid: faintOwner, isSwitchIn: true };
+          }
+        }
+      }
+    }
+    return { selecting: true, slot: 0, ownerPid: ls.initiatorId, isSwitchIn: true };
+  }
+
+  // Intro / Turn execution / Battle text boxes: Initiator's A press advances dialogue smoothly
+  return { selecting: false, slot: -1, ownerPid: ls.initiatorId };
+}
+
+function updateCoopTurnBanner(turnInfo, ls) {
+  const isMyTurn = turnInfo.selecting && turnInfo.ownerPid === state.myPlayerId;
+  const isPeerTurn = turnInfo.selecting && turnInfo.ownerPid !== state.myPlayerId;
+  const key = `${turnInfo.selecting ? 1 : 0}:${turnInfo.slot}:${turnInfo.ownerPid}:${turnInfo.isSwitchIn ? 1 : 0}`;
+  if (key === ls.lastBannerKey) return;
+  ls.lastBannerKey = key;
+
+  coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
+  const txtEl = document.getElementById('coopBattleLiveText');
+  const monLabel = ls.slotLeadNames.get(turnInfo.slot) || `Ô #${turnInfo.slot + 1}`;
+  if (isMyTurn) {
+    coopBattleLiveBar.classList.add('my-turn');
+    txtEl.textContent = turnInfo.isSwitchIn
+      ? '🔄 LƯỢT BẠN! Chọn Pokémon thay thế ra sân'
+      : `⚔️ LƯỢT BẠN! Chọn chiêu cho ${monLabel}`;
+    if (ls.lastOwnerPid !== state.myPlayerId) triggerHaptic('medium');
+  } else if (isPeerTurn) {
+    coopBattleLiveBar.classList.add('peer-turn');
+    const peerName = ls.playerNames.get(turnInfo.ownerPid) || 'Đồng đội';
+    txtEl.textContent = turnInfo.isSwitchIn
+      ? `⏳ Chờ ${peerName} chọn Pokémon thay thế...`
+      : `⏳ Chờ ${peerName} chọn chiêu cho ${monLabel}...`;
+  } else {
+    txtEl.textContent = '⚔️ Đang thực hiện lượt đánh Co-op 3D...';
+  }
+  ls.lastOwnerPid = turnInfo.ownerPid;
+}
+
+function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
+  const ls = state.lockstep;
+  if (!ls || !ls.running || !state.core) return;
+
+  // Latch brief taps/presses so rapid taps between 4-frame slices are NEVER lost!
+  ls.latchedKeys |= combinedKeys;
+  if (touchBit) {
+    ls.latchedTouch = 1;
+    ls.latchedTx = tx;
+    ls.latchedTy = ty;
+  }
+
+  // Always produce & transmit local input slices up to (execSlice + LOCKSTEP_LEAD_SLICES) -> zero deadlock!
+  while (ls.nextSendSlice <= ls.execSlice + LOCKSTEP_LEAD_SLICES) {
+    const k = combinedKeys | ls.latchedKeys;
+    const t = touchBit ? 1 : ls.latchedTouch;
+    const x = touchBit ? tx : ls.latchedTx;
+    const y = touchBit ? ty : ls.latchedTy;
+    const wasQuickLatch = (!touchBit && ls.latchedTouch) || (!combinedKeys && ls.latchedKeys);
+    ls.latchedKeys = 0;
+    ls.latchedTouch = 0;
+
+    const frames = [];
+    for (let i = 0; i < LOCKSTEP_SLICE_FRAMES; i++) {
+      // If user already lifted finger/key, release on frame 3 so DS detects a crisp tap!
+      if (wasQuickLatch && i === LOCKSTEP_SLICE_FRAMES - 1) {
+        frames.push([0, 0, 0, 0]);
+      } else {
+        frames.push([k, t, x, y]);
+      }
+    }
+    storeLockstepSlice(ls, state.myPlayerId, ls.nextSendSlice, frames);
+    sendP2p({
+      type: 'BATTLE_INPUT_SLICE',
+      battleId: ls.battleId,
+      sliceId: ls.nextSendSlice,
+      frames
+    }).catch(() => {});
+    ls.nextSendSlice++;
+  }
+
+  // Wait until ALL participants' input slices for execSlice have arrived
+  const curMap = ls.slices.get(ls.execSlice);
+  if (!curMap) return;
+  for (const pid of ls.participants) {
+    if (!curMap.has(pid)) return;
+  }
+
+  const heap = syncCachedHeapViews();
+  const dv = cachedRamDv;
+  if (!heap || !dv) return;
+
+  const turnInfo = getDeterministicBattleInputOwner(heap, dv, ls);
+  updateCoopTurnBanner(turnInfo, ls);
+
+  const ownerFrames = curMap.get(turnInfo.ownerPid) || curMap.get(ls.initiatorId);
+  const inp = (ownerFrames && ownerFrames[ls.execSub]) || [0, 0, 0, 0];
+
+  state.core._runFrame(1, inp[0], inp[1], inp[2], inp[3]);
+  drainSpuIntoRingBuffer(1, false);
+
+  syncCachedHeapViews();
+  if (cachedTopRgba && cachedBotRgba) {
+    display.renderDualFrame(cachedTopRgba, cachedBotRgba);
+  }
+
+  ls.execSub++;
+  if (ls.execSub >= LOCKSTEP_SLICE_FRAMES) {
+    ls.slices.delete(ls.execSlice - 2);
+    ls.execSlice++;
+    ls.execSub = 0;
+  }
+
+  frameCounter++;
+  if (checkBattleOverlayEdge()) return;
+  noteGameSaveChanges(nowMs);
+  if (gameSaveDirty && nowMs >= gameSaveWriteAt) flushGameSave();
+}
+
+async function startCoopLockstepAsInitiator(msg) {
+  const ok = injectCoopTeamIntoLiveBattle(msg);
+  state.pendingEncounter = null;
+  if (!ok) {
+    sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: msg.battleId }).catch(() => {});
+    resumeIntoSoloBattle();
+    return;
+  }
+
+  const ls = createLockstepContext(msg, true);
+  state.lockstep = ls;
+  state.encounterPaused = true;
+  state.inCoopLockstep = true;
+  if (state.core?._setCheats) { const p = state.core._malloc(1); state.core.HEAPU8[p] = 0; state.core._setCheats(p); state.core._free(p); }
+  resetAudioBuffer();
+  coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
+  document.getElementById('coopBattleLiveText').textContent = '🔄 Đang nén & đồng bộ trận 3D sang máy đồng đội...';
+
+  // Capture exact battle-entry savestate (with merged Co-op team already injected!)
+  const stLen = state.core._stateSave();
+  const stPtr = state.core._stateGetPointer(0) >>> 0;
+  const rawState = state.core.HEAPU8.slice(stPtr, stPtr + stLen);
+
+  const { bytes: payload, compressed } = await compressStateBytes(rawState);
+  const totalChunks = Math.ceil(payload.length / SNAPSHOT_CHUNK_BYTES);
+
+  await sendP2p({
+    type: 'BATTLE_SNAPSHOT_BEGIN',
+    battleId: msg.battleId,
+    totalBytes: payload.length,
+    rawBytes: rawState.length,
+    compressed,
+    totalChunks
+  });
+
+  for (let seq = 0; seq < totalChunks; seq++) {
+    if (!state.lockstep || state.lockstep.battleId !== msg.battleId) return;
+    const start = seq * SNAPSHOT_CHUNK_BYTES;
+    const end = Math.min(payload.length, start + SNAPSHOT_CHUNK_BYTES);
+    const b64 = bytesToBase64(payload.subarray(start, end));
+    await sendP2p({
+      type: 'BATTLE_SNAPSHOT_CHUNK',
+      battleId: msg.battleId,
+      seq,
+      b64
+    });
+    const pct = Math.round(((seq + 1) / totalChunks) * 100);
+    document.getElementById('coopBattleLiveText').textContent = `🔄 Đồng bộ trận 3D: ${pct}%...`;
+  }
+
+  await sendP2p({
+    type: 'BATTLE_SNAPSHOT_END',
+    battleId: msg.battleId,
+    totalChunks
+  });
+  document.getElementById('coopBattleLiveText').textContent = '⏳ Chờ đồng đội nạp xong sân đấu 3D...';
+  await sendP2p({ type: 'BATTLE_LOCKSTEP_READY', battleId: msg.battleId });
+}
+
+function startCoopLockstepAsGuest(msg) {
+  const ls = createLockstepContext(msg, false);
+  state.lockstep = ls;
+  state.encounterPaused = true;
+  state.inCoopLockstep = true;
+  if (state.core?._setCheats) { const p = state.core._malloc(1); state.core.HEAPU8[p] = 0; state.core._setCheats(p); state.core._free(p); }
+  resetAudioBuffer();
+
+  // 1. Snapshot Guest's OWN Overworld state + original SaveParty so Guest returns to their own world after battle!
+  const heap = syncCachedHeapViews();
+  const dv = cachedRamDv;
+  const savePartyOff = dv ? locateSavePartyOff(dv) : null;
+  if (heap && dv && savePartyOff !== null) {
+    const cnt = Math.min(6, Math.max(0, dv.getUint32(savePartyOff + 4, true)));
+    const origSlots = [];
+    const ownPids = new Set();
+    for (let i = 0; i < cnt; i++) {
+      const off = savePartyOff + 8 + i * 220;
+      const pid = dv.getUint32(off, true) >>> 0;
+      origSlots.push({ pid, raw: heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220) });
+      ownPids.add(pid);
+    }
+    ls.guestSavePartyOff = savePartyOff;
+    ls.guestOrigSlots = origSlots;
+    ls.guestOwnPids = ownPids;
+  }
+
+  const preLen = state.core._stateSave();
+  const prePtr = state.core._stateGetPointer(0) >>> 0;
+  ls.guestPreBattleState = state.core.HEAPU8.slice(prePtr, prePtr + preLen);
+
+  coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
+  const initName = ls.playerNames.get(ls.initiatorId) || 'Chủ trận';
+  document.getElementById('coopBattleLiveText').textContent = `🔄 Đang nhận trận đấu 3D từ ${initName}...`;
+}
+
+async function finalizeGuestBattleSnapshot(ls) {
+  try {
+    document.getElementById('coopBattleLiveText').textContent = '🔄 Đang mở sân đấu 3D đồng bộ...';
+    const meta = ls.recvMeta;
+    const totalLen = ls.recvChunks.reduce((sum, ch) => sum + (ch ? ch.length : 0), 0);
+    const merged = new Uint8Array(totalLen);
+    let pos = 0;
+    for (const ch of ls.recvChunks) {
+      if (!ch) throw new Error('Thiếu gói dữ liệu trận đấu');
+      merged.set(ch, pos);
+      pos += ch.length;
+    }
+    const rawState = await decompressStateBytes(merged, !!meta.compressed);
+
+    // Load exact Initiator battle-entry savestate into Guest's DeSmuME WASM core!
+    const ptr = state.core._stateGetPointer(rawState.length) >>> 0;
+    state.core.HEAPU8.set(rawState, ptr);
+    state.core._stateLoad();
+    syncCachedHeapViews();
+    resetAudioBuffer();
+    state.wasInBattleOverlay = true;
+    ls.recvChunks = null;
+
+    document.getElementById('coopBattleLiveText').textContent = '✓ Đã vào sân 3D — chờ bắt đầu...';
+    await sendP2p({ type: 'BATTLE_LOCKSTEP_READY', battleId: ls.battleId });
+  } catch (err) {
+    abortCoopLockstepAndRestore(`Lỗi đồng bộ sân 3D: ${err.message || err}`);
+  }
+}
+
+function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates) {
+  if (!ls || ls.isInitiator || !state.core) return;
+
+  // 1. Read Guest's updated 220-byte Pokémon structs (real EXP, Level, HP, PP, Status!) out of post-battle RAM
+  const updatedByPid = new Map();
+  if (applyBattlePartyUpdates && ls.guestOwnPids && ls.guestOwnPids.size > 0) {
+    const heap = syncCachedHeapViews();
+    const dv = cachedRamDv;
+    const postPartyOff = dv ? locateSavePartyOff(dv) : null;
+    if (heap && dv && postPartyOff !== null) {
+      const postCount = Math.min(6, Math.max(0, dv.getUint32(postPartyOff + 4, true)));
+      for (let i = 0; i < postCount; i++) {
+        const off = postPartyOff + 8 + i * 220;
+        const pid = dv.getUint32(off, true) >>> 0;
+        if (ls.guestOwnPids.has(pid)) {
+          updatedByPid.set(pid, heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220));
+        }
+      }
+    }
+  }
+
+  // 2. Reload Guest's OWN Overworld savestate (back in Guest's world, own Trainer Name, story flags & Bag!)
+  if (ls.guestPreBattleState) {
+    const ptr = state.core._stateGetPointer(ls.guestPreBattleState.length) >>> 0;
+    state.core.HEAPU8.set(ls.guestPreBattleState, ptr);
+    state.core._stateLoad();
+    syncCachedHeapViews();
+    resetAudioBuffer();
+    state.wasInBattleOverlay = false;
+  }
+
+  // 3. Apply Guest's real post-battle Pokémon updates (EXP, Level, HP, PP, Status!) into Guest's own SaveParty!
+  if (applyBattlePartyUpdates && ls.guestSavePartyOff !== null && ls.guestOrigSlots && updatedByPid.size > 0) {
+    const heap = syncCachedHeapViews();
+    const dv = cachedRamDv;
+    if (heap && dv) {
+      for (let i = 0; i < ls.guestOrigSlots.length && i < 6; i++) {
+        const orig = ls.guestOrigSlots[i];
+        const nextBytes = updatedByPid.get(orig.pid) || orig.raw;
+        heap.set(nextBytes, state.mainMemPtr + ls.guestSavePartyOff + 8 + i * 220);
+      }
+      dv.setUint32(ls.guestSavePartyOff + 4, ls.guestOrigSlots.length, true);
+    }
+  }
+}
+
+function finishCoopLockstepBattle() {
+  const ls = state.lockstep;
+  if (!ls) return;
+  state.lockstep = null;
+  state.inCoopLockstep = false;
+  state.encounterPaused = false;
+  coopBattleLiveBar.classList.add('hidden');
+  coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
+
+  if (ls.isInitiator) {
+    if (state.coopBattleBackup) {
+      restorePartyAfterCoopBattle();
+    } else {
+      state.activeBattle = null;
+      sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: ls.battleId, outcome: 'WIN' }).catch(() => {});
+    }
+  } else {
+    restoreGuestOverworldWithBattleExp(ls, true);
+    state.activeBattle = null;
+    pollBw2Ram(true);
+    noteGameSaveChanges(performance.now());
+    flushGameSave();
+    setGameSaveStatus('🏆 Trận Co-op kết thúc! Đã cập nhật EXP, HP & PP cho đội của bạn.');
+  }
+  lastRafTime = 0;
+  frameAccumMs = 0;
+  applyActiveActionReplayCheats();
+}
+
+function abortCoopLockstepAndRestore(reasonMsg) {
+  const ls = state.lockstep;
+  state.lockstep = null;
+  state.inCoopLockstep = false;
+  state.activeBattle = null;
+  state.encounterPaused = false;
+  coopTeamBackdrop.classList.add('hidden');
+  coopBattleLiveBar.classList.add('hidden');
+  coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
+
+  if (ls && !ls.isInitiator) {
+    restoreGuestOverworldWithBattleExp(ls, false);
+    pollBw2Ram(true);
+  } else if (state.coopBattleBackup && !state.wasInBattleOverlay) {
+    restorePartyAfterCoopBattle();
+  }
+  resumeIntoSoloBattle();
+  if (reasonMsg) alert(reasonMsg);
+}
+
 document.getElementById('btnEndCoopSyncEarly').addEventListener('click', () => {
-  if (state.coopBattleBackup) {
+  const bId = state.lockstep?.battleId || state.activeBattle?.battleId;
+  if (bId) {
+    sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: bId }).catch(() => {});
+  }
+  if (state.lockstep) {
+    abortCoopLockstepAndRestore(null);
+  } else if (state.coopBattleBackup) {
     restorePartyAfterCoopBattle();
   } else {
     coopBattleLiveBar.classList.add('hidden');
@@ -2447,30 +2979,61 @@ function handleP2pMessage(type, msg) {
       msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✓ Sẵn sàng (${s.count} con)` : 'Đang chọn...'}`).join(' · ');
   } else if (type === 'BATTLE_LOAD_STAGE') {
     coopTeamBackdrop.classList.add('hidden');
-    if (state.pendingEncounter) {
-      injectCoopTeamIntoLiveBattle(msg);
-      state.pendingEncounter = null;
+    const isInitiator = !!state.pendingEncounter || msg.initiatorId === state.myPlayerId;
+    if (isInitiator) {
+      startCoopLockstepAsInitiator(msg);
     } else {
-      const names = Object.values(msg.roster || {}).map(r => `${r.name}: ${(r.party || []).map(p => p.speciesName).join(', ')}`).join(' | ');
-      document.getElementById('coopBattleLiveText').textContent = `🤝 Đã gửi đội hỗ trợ Co-op (${names})`;
-      coopBattleLiveBar.classList.remove('hidden');
+      startCoopLockstepAsGuest(msg);
     }
+    sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false }).catch(() => {});
+  } else if (type === 'BATTLE_SNAPSHOT_BEGIN') {
+    const ls = state.lockstep;
+    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId) return;
+    ls.recvMeta = msg;
+    ls.recvChunks = new Array(msg.totalChunks || 0);
+    ls.recvCount = 0;
+    document.getElementById('coopBattleLiveText').textContent = '🔄 Đang nhận trận đấu 3D: 0%...';
+  } else if (type === 'BATTLE_SNAPSHOT_CHUNK') {
+    const ls = state.lockstep;
+    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId || !ls.recvChunks) return;
+    const seq = msg.seq | 0;
+    if (seq >= 0 && seq < ls.recvChunks.length && !ls.recvChunks[seq]) {
+      ls.recvChunks[seq] = base64ToBytes(msg.b64 || '');
+      ls.recvCount++;
+      const pct = Math.round((ls.recvCount / ls.recvChunks.length) * 100);
+      document.getElementById('coopBattleLiveText').textContent = `🔄 Đang nhận trận đấu 3D: ${pct}%...`;
+    }
+  } else if (type === 'BATTLE_SNAPSHOT_END') {
+    const ls = state.lockstep;
+    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId || !ls.recvChunks) return;
+    finalizeGuestBattleSnapshot(ls);
+  } else if (type === 'BATTLE_LOCKSTEP_GO') {
+    const ls = state.lockstep;
+    if (!ls || ls.battleId !== msg.battleId) return;
+    ls.running = true;
     state.encounterPaused = false;
     lastRafTime = 0;
     frameAccumMs = 0;
-    sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false });
+    document.getElementById('coopBattleLiveText').textContent = '⚔️ Đang vào trận Co-op 3D đồng bộ 2 máy!';
+    triggerHaptic('medium');
+  } else if (type === 'BATTLE_INPUT_SLICE') {
+    const ls = state.lockstep;
+    if (!ls || ls.battleId !== msg.battleId) return;
+    if (msg.fromPlayerId && Array.isArray(msg.frames)) {
+      storeLockstepSlice(ls, msg.fromPlayerId, msg.sliceId | 0, msg.frames);
+    }
   } else if (type === 'BATTLE_FINAL_RESULT') {
-    state.inCoopLockstep = false;
-    state.activeBattle = null;
-    coopBattleLiveBar.classList.add('hidden');
+    if (state.lockstep) {
+      finishCoopLockstepBattle();
+    } else {
+      state.inCoopLockstep = false;
+      state.activeBattle = null;
+      coopBattleLiveBar.classList.add('hidden');
+      coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
+    }
     commitBattleResultToIndependentSave(msg.battleId, msg.perPlayerReceipts?.[state.myPlayerId]);
   } else if (type === 'BATTLE_SAFE_ABORT') {
-    state.inCoopLockstep = false;
-    state.activeBattle = null;
-    coopTeamBackdrop.classList.add('hidden');
-    if (state.coopBattleBackup) restorePartyAfterCoopBattle();
-    resumeIntoSoloBattle();
-    alert(`Trận Co-op đã hủy an toàn (${msg.code}): ${msg.message}`);
+    abortCoopLockstepAndRestore(`Trận Co-op đã hủy an toàn (${msg.code}): ${msg.message}`);
   }
 }
 
@@ -2516,6 +3079,9 @@ function collectChosenParty(party, maxSlots) {
 }
 
 document.getElementById('btnAbortTeamSelect').addEventListener('click', () => {
+  if (state.activeBattle?.battleId) {
+    sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: state.activeBattle.battleId }).catch(() => {});
+  }
   coopTeamBackdrop.classList.add('hidden');
   state.inCoopLockstep = false;
   state.activeBattle = null;

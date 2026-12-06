@@ -654,4 +654,80 @@ enum RomAndSaveUtils {
         normalized.append(footer)
         return normalized
     }
+
+    // MARK: - Fast Overworld BTX0 Sprite Reader (a/0/4/8) for Real Nate/Rosa + Following Pokémon
+
+    private struct SpriteNarcIndex {
+        let romPath: String
+        let gmifDataBase: UInt64
+        let count: Int
+        let btafBytes: Data
+    }
+    private static let spriteIdxLock = NSLock()
+    private static var cachedSpriteIndex: SpriteNarcIndex? = nil
+
+    static func readOverworldBtxSprite(sourceURL: URL, btxIndex: Int) -> Data? {
+        guard btxIndex >= 0 && btxIndex < 5000 else { return nil }
+        spriteIdxLock.lock()
+        var idx = cachedSpriteIndex
+        if idx == nil || idx?.romPath != sourceURL.path {
+            idx = buildSpriteNarcIndex(sourceURL: sourceURL)
+            cachedSpriteIndex = idx
+        }
+        spriteIdxLock.unlock()
+
+        guard let index = idx, btxIndex < index.count,
+              let fh = try? FileHandle(forReadingFrom: sourceURL) else { return nil }
+        defer { try? fh.close() }
+
+        let s = Int(readU32LE(index.btafBytes, btxIndex * 8))
+        let e = Int(readU32LE(index.btafBytes, btxIndex * 8 + 4))
+        guard e > s && (e - s) <= 262_144 else { return nil }
+        do {
+            try fh.seek(toOffset: index.gmifDataBase + UInt64(s))
+            return fh.readData(ofLength: e - s)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func buildSpriteNarcIndex(sourceURL: URL) -> SpriteNarcIndex? {
+        guard let fh = try? FileHandle(forReadingFrom: sourceURL) else { return nil }
+        defer { try? fh.close() }
+        let hdr = fh.readData(ofLength: 0x200)
+        guard hdr.count >= 0x200 else { return nil }
+        let fntOff = UInt64(readU32LE(hdr, 0x40))
+        let fntSize = Int(readU32LE(hdr, 0x44))
+        let fatOff = UInt64(readU32LE(hdr, 0x48))
+        let fatSize = Int(readU32LE(hdr, 0x4C))
+        try? fh.seek(toOffset: fntOff)
+        let fnt = fh.readData(ofLength: fntSize)
+        try? fh.seek(toOffset: fatOff)
+        let fat = fh.readData(ofLength: fatSize)
+        let paths = resolveNitroPaths(fnt: fnt)
+        guard let fid = paths["a/0/4/8"], (fid + 1) * 8 <= fat.count else { return nil }
+        let narcStart = UInt64(readU32LE(fat, fid * 8))
+
+        try? fh.seek(toOffset: narcStart)
+        let narcHdr = fh.readData(ofLength: 28)
+        guard narcHdr.count == 28,
+              String(data: narcHdr.subdata(in: 0..<4), encoding: .ascii) == "NARC",
+              String(data: narcHdr.subdata(in: 0x10..<0x14), encoding: .ascii) == "BTAF" else { return nil }
+        let btafSize = Int(readU32LE(narcHdr, 0x14))
+        let count = Int(readU32LE(narcHdr, 0x18))
+        guard count > 0 && count <= 10_000 else { return nil }
+
+        try? fh.seek(toOffset: narcStart + 0x1C)
+        let btafBytes = fh.readData(ofLength: count * 8)
+        guard btafBytes.count == count * 8 else { return nil }
+
+        let btnfOff = narcStart + 0x10 + UInt64(btafSize)
+        try? fh.seek(toOffset: btnfOff)
+        let btnfHdr = fh.readData(ofLength: 8)
+        guard btnfHdr.count == 8 else { return nil }
+        let btnfSize = UInt64(readU32LE(btnfHdr, 4))
+        let gmifDataBase = btnfOff + btnfSize + 8
+
+        return SpriteNarcIndex(romPath: sourceURL.path, gmifDataBase: gmifDataBase, count: count, btafBytes: btafBytes)
+    }
 }

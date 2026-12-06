@@ -528,6 +528,48 @@ export class CoopRoomHost extends EventEmitter {
         break;
       }
 
+      case 'BATTLE_SNAPSHOT_BEGIN':
+      case 'BATTLE_SNAPSHOT_CHUNK':
+      case 'BATTLE_SNAPSHOT_END':
+      case 'BATTLE_INPUT_SLICE': {
+        const b = this.activeBattle;
+        if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
+        const fwd = { ...msg, fromPlayerId: sender.playerId };
+        for (const pid of b.participants) {
+          if (pid === sender.playerId) continue;
+          const p = this.players.get(pid);
+          if (p?.connected && p.socket) sendJson(p.socket, fwd);
+        }
+        break;
+      }
+
+      case 'BATTLE_LOCKSTEP_READY': {
+        const b = this.activeBattle;
+        if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
+        if (!b.lockstepReady) b.lockstepReady = new Set();
+        b.lockstepReady.add(sender.playerId);
+        if (b.participants.every(pid => b.lockstepReady.has(pid))) {
+          for (const pid of b.participants) {
+            const p = this.players.get(pid);
+            if (p?.connected && p.socket) {
+              sendJson(p.socket, {
+                type: 'BATTLE_LOCKSTEP_GO',
+                battleId: b.battleId,
+                participants: b.participants
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'BATTLE_LOCKSTEP_ABORT': {
+        const b = this.activeBattle;
+        if (!b || !b.participants.includes(sender.playerId)) break;
+        this._abortActiveBattle('PEER_ENDED', `${sender.name} đã rời khỏi chế độ đồng bộ trận đấu.`);
+        break;
+      }
+
       case 'BATTLE_CLIENT_FINISH': {
         const b = this.activeBattle;
         if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
@@ -713,6 +755,7 @@ export class CoopRoomHost extends EventEmitter {
 
     this.activeBattle = {
       battleId,
+      initiatorId: inv.initiatorId,
       phase: 'TEAM_SELECT',
       kind: inv.encounter?.kind || 'trainer',
       encounter: inv.encounter,
@@ -800,7 +843,7 @@ export class CoopRoomHost extends EventEmitter {
     if (b.participants.every(pid => b.selections.get(pid)?.ready)) {
       b.phase = 'LOADING_STAGE';
       const roster = Object.fromEntries(
-        b.participants.map((pid, idx) => [pid, { fieldPosition: idx, party: b.selections.get(pid).selectedParty }])
+        b.participants.map((pid, idx) => [pid, { fieldPosition: idx, name: this.players.get(pid)?.name || pid, party: b.selections.get(pid).selectedParty }])
       );
       for (const pid of b.participants) {
         const p = this.players.get(pid);
@@ -808,10 +851,12 @@ export class CoopRoomHost extends EventEmitter {
           sendJson(p.socket, {
             type: 'BATTLE_LOAD_STAGE',
             battleId: b.battleId,
+            initiatorId: b.initiatorId || b.participants[0],
             mode: b.mode,
             rngSeed: b.rngSeed,
             difficulty: b.difficulty,
             encounter: b.encounter,
+            participants: b.participants.map((id, idx) => ({ playerId: id, name: this.players.get(id)?.name || id, fieldPosition: idx })),
             roster
           });
         }

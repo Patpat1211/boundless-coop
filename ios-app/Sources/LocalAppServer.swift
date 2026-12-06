@@ -191,6 +191,25 @@ final class LocalAppServer {
             return
         }
 
+        if path == "/api/rom-sprite" && req.method == "GET" {
+            let btxIdx = Int(query["btx"] ?? "-1") ?? -1
+            let files = (try? FileManager.default.contentsOfDirectory(at: documentsDir, includingPropertiesForKeys: nil)) ?? []
+            if btxIdx >= 0,
+               let ndsUrl = files.first(where: { $0.pathExtension.lowercased() == "nds" }),
+               let btxData = RomAndSaveUtils.readOverworldBtxSprite(sourceURL: ndsUrl, btxIndex: btxIdx) {
+                sendRawResponse(
+                    fd: fd,
+                    status: "200 OK",
+                    mime: "application/octet-stream",
+                    body: btxData,
+                    extraHeaders: ["Cache-Control: public, max-age=86400"]
+                )
+            } else {
+                sendRawResponse(fd: fd, status: "404 Not Found", mime: "text/plain", body: Data())
+            }
+            return
+        }
+
         if path == "/api/local-rom" && req.method == "GET" {
             guard let prepared = resolvePreparedRom() else {
                 sendJsonResponse(fd: fd, status: 404, obj: ["error": "Chưa có file .nds trong ứng dụng. Hãy bấm Chọn file .nds!"])
