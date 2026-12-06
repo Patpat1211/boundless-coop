@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { openRom, parseNarc } from '../../tools/narc.mjs';
 
 function ndsHeaderCrc16(hdrBuf) {
@@ -297,4 +298,84 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
   fs.renameSync(tmpDest, destRomPath);
 
   return { patched: true, upgradedCount, newUsedSize: appendCursor };
+}
+
+/**
+ * Applies a VPKZ Vietnamese localization pack (NFTR fonts + Gen 5 text banks)
+ * 100% IN-PLACE onto a copied ROM file without modifying header or relocating FAT entries.
+ */
+export function applyVietnameseVpackInPlace(romPath, vpackPath) {
+  if (!fs.existsSync(vpackPath) || !fs.existsSync(romPath)) return { applied: false };
+  const rawVpk = fs.readFileSync(vpackPath);
+  if (rawVpk.length < 16 || rawVpk.subarray(0, 4).toString('ascii') !== 'VPKZ') return { applied: false };
+  const payload = zlib.inflateRawSync(rawVpk.subarray(8));
+  if (payload.subarray(0, 4).toString('ascii') !== 'VPK1') return { applied: false };
+
+  const rom = openRom(romPath);
+  const fatOff = rom.hdr.readUInt32LE(0x48);
+  const fatSize = rom.hdr.readUInt32LE(0x4C);
+  const fatBuf = Buffer.from(rom.fatBuf);
+  const pathToFileId = new Map(rom.pathToFileId);
+  rom.close();
+
+  const fatCount = Math.floor(fatSize / 8);
+  const fd = fs.openSync(romPath, 'r+');
+  const fileSize = fs.fstatSync(fd).size;
+
+  function maxInPlaceCap(fid, oldStart, oldEnd) {
+    let nextStart = fileSize;
+    for (let i = 0; i < fatCount; i++) {
+      if (i === fid) continue;
+      const s = fatBuf.readUInt32LE(i * 8);
+      if (s >= oldEnd && s < nextStart) nextStart = s;
+    }
+    return Math.max(oldEnd - oldStart, nextStart - oldStart);
+  }
+
+  let pos = 4;
+  const narcCount = payload.readUInt32LE(pos); pos += 4;
+  let patchedNarcs = 0;
+
+  for (let n = 0; n < narcCount; n++) {
+    const pLen = payload.readUInt16LE(pos); pos += 2;
+    const narcPath = payload.subarray(pos, pos + pLen).toString('utf8'); pos += pLen;
+    const entryCount = payload.readUInt32LE(pos); pos += 4;
+
+    const replacements = [];
+    for (let e = 0; e < entryCount; e++) {
+      const idx = payload.readUInt32LE(pos); pos += 4;
+      const len = payload.readUInt32LE(pos); pos += 4;
+      replacements.push({ idx, data: payload.subarray(pos, pos + len) });
+      pos += len;
+    }
+
+    const fid = pathToFileId.get(narcPath);
+    if (fid === undefined) continue;
+    const oldStart = fatBuf.readUInt32LE(fid * 8);
+    const oldEnd = fatBuf.readUInt32LE(fid * 8 + 4);
+    const origNarc = Buffer.alloc(oldEnd - oldStart);
+    fs.readSync(fd, origNarc, 0, origNarc.length, oldStart);
+    const files = parseNarc(origNarc).map(b => Buffer.from(b));
+
+    for (const r of replacements) {
+      if (r.idx < files.length) files[r.idx] = Buffer.from(r.data);
+    }
+    const newNarc = buildNarc(files, origNarc);
+    const cap = maxInPlaceCap(fid, oldStart, oldEnd);
+    if (newNarc.length > cap) continue;
+
+    fs.writeSync(fd, newNarc, 0, newNarc.length, oldStart);
+    if (newNarc.length < oldEnd - oldStart) {
+      fs.writeSync(fd, Buffer.alloc((oldEnd - oldStart) - newNarc.length, 0xFF), 0, (oldEnd - oldStart) - newNarc.length, oldStart + newNarc.length);
+    }
+    const fatEntry = Buffer.alloc(8);
+    fatEntry.writeUInt32LE(oldStart, 0);
+    fatEntry.writeUInt32LE(oldStart + newNarc.length, 4);
+    fs.writeSync(fd, fatEntry, 0, 8, fatOff + fid * 8);
+    fatEntry.copy(fatBuf, fid * 8);
+    patchedNarcs++;
+  }
+
+  fs.closeSync(fd);
+  return { applied: patchedNarcs > 0, patchedNarcs };
 }

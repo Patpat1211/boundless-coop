@@ -61,9 +61,10 @@ const defaultPrefs = {
   audioGain: 100,
   haptics: true,
   autoRun: false,
-  edgeSmooth: true,
+  edgeSmooth: false,
   cpuEngine: 'jit',
   romMode: 'coop',
+  gameLang: 'vi',
   portraitWidgets: {},   // widgetName -> { x, y, scale }
   landscapeWidgets: {}   // widgetName -> { x, y, scale }
 };
@@ -264,6 +265,7 @@ document.getElementById('chkEdgeSmooth').addEventListener('change', (e) => {
 
 const cpuEngineSelect = document.getElementById('cpuEngineSelect');
 const romModeSelect = document.getElementById('romModeSelect');
+const gameLangSelect = document.getElementById('gameLangSelect');
 if (cpuEngineSelect) {
   cpuEngineSelect.value = prefs.cpuEngine || 'jit';
   cpuEngineSelect.addEventListener('change', (e) => {
@@ -276,6 +278,14 @@ if (romModeSelect) {
   romModeSelect.value = prefs.romMode || 'coop';
   romModeSelect.addEventListener('change', (e) => {
     prefs.romMode = e.target.value;
+    savePrefs();
+    if (state.romLoaded) bootPreparedServerRom();
+  });
+}
+if (gameLangSelect) {
+  gameLangSelect.value = prefs.gameLang || 'vi';
+  gameLangSelect.addEventListener('change', (e) => {
+    prefs.gameLang = e.target.value;
     savePrefs();
     if (state.romLoaded) bootPreparedServerRom();
   });
@@ -495,24 +505,62 @@ function ringAvailable() {
   return (ringWrite - Math.floor(ringReadPos) + RING_SIZE) & RING_MASK;
 }
 
-function drainSpuIntoRingBuffer(effSpeed) {
+// ================= ZERO-GC CACHED WASM HEAP VIEWS (ZERO PER-FRAME ALLOCATION ON iOS) =================
+let cachedHeapBuf = null;
+let cachedRamDv = null;
+let cachedTopRgba = null;
+let cachedBotRgba = null;
+let cachedAudioI16 = null;
+let cachedFbPtr = 0;
+let cachedAudioPtr = 0;
+let cachedMainMemPtr = 0;
+let iosThermalLevel = 0; // 0=nominal, 1=fair, 2=serious, 3=critical
+
+window.__onThermalState = (level) => {
+  iosThermalLevel = Number(level) || 0;
+};
+
+function syncCachedHeapViews() {
+  const core = state.core;
+  if (!core) return null;
+  const heap = core.HEAPU8;
+  if (
+    cachedHeapBuf === heap.buffer &&
+    cachedFbPtr === state.fbPtr &&
+    cachedAudioPtr === state.audioPtr &&
+    cachedMainMemPtr === state.mainMemPtr
+  ) {
+    return heap;
+  }
+  cachedHeapBuf = heap.buffer;
+  cachedFbPtr = state.fbPtr;
+  cachedAudioPtr = state.audioPtr;
+  cachedMainMemPtr = state.mainMemPtr;
+  cachedRamDv = state.mainMemPtr ? new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024) : null;
+  cachedTopRgba = state.fbPtr ? heap.subarray(state.fbPtr, state.fbPtr + 256 * 192 * 4) : null;
+  cachedBotRgba = state.fbPtr ? heap.subarray(state.fbPtr + 256 * 192 * 4, state.fbPtr + 256 * 384 * 4) : null;
+  cachedAudioI16 = state.audioPtr ? new Int16Array(heap.buffer, heap.byteOffset + state.audioPtr, 4096) : null;
+  return heap;
+}
+
+function drainSpuIntoRingBuffer(effSpeed, skipCopy = false) {
   if (!state.core || !state.audioPtr) return;
   const got = state.core._fillAudioBuffer(2048);
-  if (got <= 0 || !audioEnabled || audioCtx?.state !== 'running' || document.hidden || appInBackground) return;
+  if (skipCopy || got <= 0 || !audioEnabled || audioCtx?.state !== 'running' || document.hidden || appInBackground) return;
 
-  const i16 = new Int16Array(state.core.HEAPU8.buffer, state.audioPtr, got * 2);
-  const step = effSpeed > 1 ? effSpeed : 1;
+  syncCachedHeapViews();
+  const i16 = cachedAudioI16;
+  if (!i16) return;
   const inv = 1.0 / 32768.0;
-
   // Keep playback close to the emulated frame after a long scheduling stall.
   if (ringAvailable() > 8192) {
     ringReadPos = (ringWrite - 4096) & RING_MASK;
   }
-  for (let i = 0; i < got; i += step) {
-    const nextW = (ringWrite + 1) & RING_MASK;
+  // During fast-forward we already skipped copying earlier subframes, so copy this final subframe at 1:1!
+  for (let i = 0; i < got; i++) {
     ringL[ringWrite] = i16[i * 2] * inv;
     ringR[ringWrite] = i16[i * 2 + 1] * inv;
-    ringWrite = nextW;
+    ringWrite = (ringWrite + 1) & RING_MASK;
   }
 }
 
@@ -770,12 +818,58 @@ window.addEventListener('keyup', (e) => {
   }
 });
 
+// ================= PREVENT iOS LONG-PRESS BLUE SELECTION / COPY-PASTE CALLOUT =================
+function isEditableTarget(el) {
+  return Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable));
+}
+document.addEventListener('contextmenu', (e) => {
+  if (!isEditableTarget(e.target)) e.preventDefault();
+}, { passive: false });
+document.addEventListener('selectstart', (e) => {
+  if (!isEditableTarget(e.target)) e.preventDefault();
+}, { passive: false });
+document.addEventListener('dragstart', (e) => {
+  if (!isEditableTarget(e.target)) e.preventDefault();
+}, { passive: false });
+document.addEventListener('gesturestart', (e) => {
+  e.preventDefault();
+}, { passive: false });
+document.addEventListener('selectionchange', () => {
+  if (!isEditableTarget(document.activeElement)) {
+    const sel = window.getSelection?.();
+    if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+  }
+});
+
 // ================= BOTTOM DS TOUCHSCREEN STYLUS =================
 function updateStylusCoords(clientX, clientY) {
   const rect = bottomCanvas.getBoundingClientRect();
   state.touchX = Math.max(0, Math.min(255, Math.floor(((clientX - rect.left) / rect.width) * 256)));
   state.touchY = Math.max(0, Math.min(191, Math.floor(((clientY - rect.top) / rect.height) * 192)));
 }
+topCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); }, { passive: false });
+topCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+bottomCanvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  if (e.touches[0]) {
+    state.touchActive = true;
+    updateStylusCoords(e.touches[0].clientX, e.touches[0].clientY);
+  }
+}, { passive: false });
+bottomCanvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  if (state.touchActive && e.touches[0]) {
+    updateStylusCoords(e.touches[0].clientX, e.touches[0].clientY);
+  }
+}, { passive: false });
+bottomCanvas.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  if (e.touches.length === 0) state.touchActive = false;
+}, { passive: false });
+bottomCanvas.addEventListener('touchcancel', (e) => {
+  e.preventDefault();
+  state.touchActive = false;
+}, { passive: false });
 bottomCanvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   state.touchActive = true;
@@ -982,9 +1076,9 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
   try {
     ensureAudioRunning();
     if (!importedSave && !await finishGameSave()) throw new Error('Chưa ghi xong save hiện tại.');
-    setBootProgressText('Đang kiểm tra tệp ROM & bản vá Co-op...');
-    const rawQ = prefs.romMode === 'raw' ? '?raw=1' : '';
-    const metaRes = await fetch(`/api/rom-meta${rawQ}`);
+    setBootProgressText('Đang kiểm tra tệp ROM & bản vá Co-op / Tiếng Việt...');
+    const romQs = `lang=${prefs.gameLang === 'en' ? 'en' : 'vi'}${prefs.romMode === 'raw' ? '&raw=1' : ''}`;
+    const metaRes = await fetch(`/api/rom-meta?${romQs}`);
     if (!metaRes.ok) {
       state.loadingBusy = false;
       if (isNativeIOS) {
@@ -1003,12 +1097,11 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
 
     const romPtr = core._prepareRomBuffer(bootSize) >>> 0;
     const CHUNK = 64 * 1024 * 1024; // 64MB fast loopback chunks (~0.45s total!)
-    const rawAmp = prefs.romMode === 'raw' ? '&raw=1' : '';
     for (let offset = 0; offset < bootSize; offset += CHUNK) {
       const len = Math.min(CHUNK, bootSize - offset);
       const pct = Math.min(99, Math.round((offset / bootSize) * 100));
       setBootProgressText(`Đang mở ${meta.name}: ${pct}%...`);
-      const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}${rawAmp}`);
+      const chRes = await fetch(`/api/rom-chunk?offset=${offset}&length=${len}&${romQs}`);
       if (!chRes.ok) throw new Error(`Lỗi đọc khối ROM tại ${offset}`);
       const ab = await chRes.arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + offset);
@@ -1633,7 +1726,7 @@ function readGameProgressionFromRam(dv) {
     while (bMask) { count += bMask & 1; bMask >>>= 1; }
     state.gameBadges = count;
   }
-  const diffOff = state.partyRamOff + 0xCA34;
+  const diffOff = state.partyRamOff + 0xCA5C;
   if (diffOff < 4 * 1024 * 1024) {
     const dCode = dv.getUint8(diffOff);
     state.gameDifficulty = dCode === 1 ? 'Easy' : (dCode === 2 ? 'Challenge' : 'Normal');
@@ -1646,8 +1739,9 @@ function readGameProgressionFromRam(dv) {
 
 function pollBw2Ram(forceParty = false) {
   if (!state.romLoaded || !state.core) return;
-  const heap = state.core.HEAPU8;
-  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  const heap = syncCachedHeapViews();
+  const dv = cachedRamDv;
+  if (!heap || !dv) return;
 
   const fieldPtr = dv.getUint32(0x092290, true);
   const ov36Word = dv.getUint32(0x17F600, true);
@@ -1738,8 +1832,11 @@ function pollBw2Ram(forceParty = false) {
 
 function checkBattleOverlayEdge() {
   if (!state.romLoaded || !state.core) return false;
-  const heap = state.core.HEAPU8;
-  const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
+  // Zero overhead during offline Solo play when no Co-op session or backup is active!
+  if (!state.myPlayerId && !state.coopBattleBackup && !state.wasInBattleOverlay) return false;
+  const heap = syncCachedHeapViews();
+  const dv = cachedRamDv;
+  if (!heap || !dv) return false;
   const ov36Word = dv.getUint32(0x17F600, true);
   const zoneId = dv.getUint16(0x20F310, true);
   const inBattleNow = zoneId > 0 && zoneId < 1300 && ov36Word === OV36_BATTLE_MAGIC;
@@ -1769,13 +1866,15 @@ function checkBattleOverlayEdge() {
   return false;
 }
 
-// ================= EXACT 59.8261 HZ DS FRAME PACER (60Hz & 120Hz PROMOTION SAFE!) =================
+// ================= ADAPTIVE THERMAL-SAFE 59.8261 HZ DS FRAME PACER (iPHONE 12 / PRO MAX OPTIMIZED!) =================
 const DS_FRAME_MS = 1000.0 / 59.8261; // Authentic Nintendo DS VBlank interval (16.7151ms)
 let lastRafTime = 0;
 let frameAccumMs = 0;
 let frameCounter = 0;
 let syncInFlight = false;
 let lastSentKey = '';
+let peerArrayCache = [];
+let peerCacheDirty = true;
 
 function tickFrame(nowMs) {
   requestAnimationFrame(tickFrame);
@@ -1785,21 +1884,21 @@ function tickFrame(nowMs) {
   }
 
   if (!lastRafTime) lastRafTime = nowMs;
-  const elapsed = Math.max(0, nowMs - lastRafTime);
+  const elapsed = Math.max(0, Math.min(50, nowMs - lastRafTime));
   lastRafTime = nowMs;
-  frameAccumMs = Math.min(3 * DS_FRAME_MS, frameAccumMs + elapsed);
+  frameAccumMs = Math.min(2 * DS_FRAME_MS, frameAccumMs + elapsed);
 
-  if (frameAccumMs < DS_FRAME_MS) {
-    // On 120Hz ProMotion screens, interpolate remote Co-op sprites smoothly even on intermediate display frames!
+  if (frameAccumMs < DS_FRAME_MS - 0.5) {
     if (state.peersMap.size > 0) {
-      renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
+      if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
+      renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
     }
     return;
   }
 
-  // Consume 1 logical DS frame tick (or catch up max 2 if behind)
-  const catchupTicks = Math.min(2, Math.floor(frameAccumMs / DS_FRAME_MS));
-  frameAccumMs -= catchupTicks * DS_FRAME_MS;
+  // Consume strictly 1 vsync tick (NEVER multiply catchupTicks * effSpeed -> prevents thermal death spiral!)
+  frameAccumMs = Math.min(frameAccumMs - DS_FRAME_MS, DS_FRAME_MS * 0.5);
+  if (frameAccumMs < 0) frameAccumMs = 0;
 
   let combinedKeys = state.kbKeysMask | state.padKeysMask;
   const dpadPressed = (combinedKeys & (KEY_BITS.UP | KEY_BITS.DOWN | KEY_BITS.LEFT | KEY_BITS.RIGHT)) !== 0;
@@ -1808,32 +1907,52 @@ function tickFrame(nowMs) {
   }
 
   const effSpeed = state.inCoopLockstep ? 1 : (state.holdTurbo ? Math.max(3, state.speedMultiplier) : state.speedMultiplier);
-  const totalSubFrames = catchupTicks * effSpeed;
-  for (let s = 0; s < totalSubFrames; s++) {
-    state.core._runFrame(
-      s === totalSubFrames - 1 ? 1 : 0,
-      combinedKeys,
-      state.touchActive ? 1 : 0,
-      state.touchX,
-      state.touchY
-    );
-    drainSpuIntoRingBuffer(effSpeed);
+  const touchBit = state.touchActive ? 1 : 0;
+  const tx = state.touchX;
+  const ty = state.touchY;
+
+  // At >= 2x speed, render software 3D/2D on every 2nd display tick (30Hz visual @ 2x-4x logic!)
+  // Cuts CPU 3D rasterizer load & iPhone A14 heat by ~50% so Fast-Forward stays blazing fast for hours!
+  const shouldRenderThisTick = (effSpeed <= 1) || ((frameCounter & 1) === 0);
+  // Dynamic wall-clock frame budget: leave thermal & GPU breathing room on iPhone 12 / Pro Max!
+  const frameBudgetMs = iosThermalLevel >= 2 ? 9.5 : (effSpeed > 1 ? 12.2 : 14.5);
+  const frameStart = performance.now();
+
+  let rendered = false;
+  for (let s = 0; s < effSpeed; s++) {
+    const isLastPlanned = (s === effSpeed - 1);
+    const overBudget = (s > 0) && ((performance.now() - frameStart) >= frameBudgetMs);
+    const willStop = isLastPlanned || overBudget;
+    const doRender = (willStop && shouldRenderThisTick) ? 1 : 0;
+
+    state.core._runFrame(doRender, combinedKeys, touchBit, tx, ty);
+    if (doRender) rendered = true;
+
+    // Always drain SPU FIFO; during fast-forward only copy audio on the final step for clean pitch + low CPU
+    drainSpuIntoRingBuffer(effSpeed, effSpeed > 1 && !willStop);
+
     if (checkBattleOverlayEdge()) {
       break;
     }
+    if (willStop) break;
   }
 
-  const heap = state.core.HEAPU8;
-  const topRgba = heap.subarray(state.fbPtr, state.fbPtr + 256 * 192 * 4);
-  const botRgba = heap.subarray(state.fbPtr + 256 * 192 * 4, state.fbPtr + 256 * 384 * 4);
-  display.renderDualFrame(topRgba, botRgba);
+  if (rendered) {
+    syncCachedHeapViews();
+    if (cachedTopRgba && cachedBotRgba) {
+      display.renderDualFrame(cachedTopRgba, cachedBotRgba);
+    }
+  }
 
   frameCounter++;
-  if (frameCounter % 3 === 0) {
+  // Poll RAM at 20Hz only while in a Co-op room; 2Hz during offline Solo play (saves huge CPU!)
+  const pollStride = state.myPlayerId ? 3 : 30;
+  if (frameCounter % pollStride === 0) {
     pollBw2Ram();
   }
   if (state.peersMap.size > 0) {
-    renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, [...state.peersMap.values()]);
+    if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
+    renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
   }
 
   // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
@@ -1977,6 +2096,7 @@ function resetRoomUi() {
   state.myPlayerId = null;
   state.roomState = null;
   state.peersMap.clear();
+  peerCacheDirty = true;
   state.activeBattle = null;
   state.inCoopLockstep = false;
   document.getElementById('notConnectedBox').classList.remove('hidden');
@@ -2011,6 +2131,7 @@ function updateRoomRoster(room) {
   for (const id of [...state.peersMap.keys()]) {
     if (!activeIds.has(id)) state.peersMap.delete(id);
   }
+  peerCacheDirty = true;
 }
 
 // ================= REAL IN-GAME ENCOUNTER INTERCEPTION & LIVE 3D DS BATTLE RAM CO-OP =================
@@ -2292,6 +2413,7 @@ function handleP2pMessage(type, msg) {
     updateRoomRoster(msg.room);
   } else if (type === 'PEER_OVERWORLD') {
     state.peersMap.set(msg.playerId, { playerId: msg.playerId, slot: msg.slot, name: msg.name, overworld: msg.overworld });
+    peerCacheDirty = true;
   } else if (type === 'BATTLE_INVITE_INCOMING') {
     showInviteBannerEverywhere(msg);
   } else if (type === 'BATTLE_INVITE_EXPIRED') {

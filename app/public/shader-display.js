@@ -16,7 +16,7 @@ void main() {
 }`;
 
 const FRAG_SRC = `#version 300 es
-precision highp float;
+precision mediump float;
 in vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uTexSize;
@@ -34,18 +34,15 @@ vec4 sampleCrisp(vec2 uv) {
 
 void main() {
   if (uMode == 0) {
-    vec2 nearestUv = (floor(vUv * uTexSize) + 0.5) / uTexSize;
-    fragColor = texture(uTex, nearestUv);
+    fragColor = texture(uTex, vUv);
     return;
   }
   vec4 base = sampleCrisp(vUv);
   if (uMode == 1) {
-    // Subtle contrast & crisp edge preservation
     vec3 col = clamp((base.rgb - 0.5) * 1.04 + 0.5, 0.0, 1.0);
     fragColor = vec4(col, 1.0);
     return;
   }
-  // Mode 2: Subtle 5-tap highlight glow + crisp pixels
   vec2 stepUv = 1.25 / uTexSize;
   vec3 c1 = texture(uTex, vUv + vec2(stepUv.x, 0.0)).rgb;
   vec3 c2 = texture(uTex, vUv - vec2(stepUv.x, 0.0)).rgb;
@@ -62,6 +59,7 @@ export class DualScreenRenderer {
     this.topCanvas = topCanvas;
     this.bottomCanvas = bottomCanvas;
     this.mode = 'crisp'; // 'off' | 'crisp' | 'glow'
+    this.modeInt = 1;
     this.topBackend = this._initScreen(topCanvas, 256, 192);
     this.botBackend = this._initScreen(bottomCanvas, 256, 192);
   }
@@ -69,14 +67,35 @@ export class DualScreenRenderer {
   setMode(mode) {
     if (['off', 'crisp', 'glow'].includes(mode)) {
       this.mode = mode;
+      this.modeInt = mode === 'off' ? 0 : (mode === 'crisp' ? 1 : 2);
+      this._syncMode(this.topBackend);
+      this._syncMode(this.botBackend);
     }
+  }
+
+  _syncMode(b) {
+    if (!b || b.kind !== 'webgl2') return;
+    const { gl } = b;
+    const filter = this.modeInt === 0 ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.uniform1i(b.uMode, this.modeInt);
   }
 
   _initScreen(canvas, w, h) {
     canvas.width = w;
     canvas.height = h;
     try {
-      const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true });
+      // Zero-copy swapchain on iOS Metal (preserveDrawingBuffer: false, no depth/stencil)
+      const gl = canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: 'high-performance',
+        desynchronized: true
+      });
       if (gl) {
         const vs = this._compile(gl, gl.VERTEX_SHADER, VERT_SRC);
         const fs = this._compile(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
@@ -98,6 +117,7 @@ export class DualScreenRenderer {
         gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
         const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -105,22 +125,20 @@ export class DualScreenRenderer {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 
-        return {
-          kind: 'webgl2',
-          gl,
-          prog,
-          vao,
-          tex,
-          uTexSize: gl.getUniformLocation(prog, 'uTexSize'),
-          uMode: gl.getUniformLocation(prog, 'uMode'),
-          w,
-          h
-        };
+        // Bind static WebGL state ONCE so every frame is just texSubImage2D + drawArrays!
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(prog);
+        const uTexSize = gl.getUniformLocation(prog, 'uTexSize');
+        const uMode = gl.getUniformLocation(prog, 'uMode');
+        gl.uniform2f(uTexSize, w, h);
+        gl.uniform1i(uMode, this.modeInt);
+
+        return { kind: 'webgl2', gl, prog, vao, tex, uTexSize, uMode, w, h };
       }
     } catch {
       // Fallback safely to 2D canvas
     }
-    const ctx2d = canvas.getContext('2d', { alpha: false });
+    const ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
     return {
       kind: '2d',
       ctx2d,
@@ -148,15 +166,7 @@ export class DualScreenRenderer {
   _drawOne(b, rgba) {
     if (b.kind === 'webgl2') {
       const { gl } = b;
-      gl.viewport(0, 0, b.w, b.h);
-      gl.useProgram(b.prog);
-      gl.bindVertexArray(b.vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, b.tex);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, b.w, b.h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-      gl.uniform2f(b.uTexSize, b.w, b.h);
-      const modeInt = this.mode === 'off' ? 0 : (this.mode === 'crisp' ? 1 : 2);
-      gl.uniform1i(b.uMode, modeInt);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else {
       b.imgData.data.set(rgba);

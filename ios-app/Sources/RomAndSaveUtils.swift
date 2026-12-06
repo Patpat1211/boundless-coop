@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Compression
 
 /// Fast Universal NITRO-FS Co-op Patcher (supports Boundless Black 2 v1.0.8, v1.0.9, v1.0.10+, and pre-patched copies)
 /// + Delta-compatible .sav <-> .dsv converter.
@@ -468,6 +469,151 @@ enum RomAndSaveUtils {
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
             return (sourceURL, "base-rom")
+        }
+    }
+
+    /// Applies VPKZ Vietnamese localization (NFTR fonts + Gen 5 text NARCs) 100% IN-PLACE onto a cached copy.
+    static func prepareLocalizedRom(sourceURL: URL, cacheDir: URL, useCoop: Bool, useVietnamese: Bool, vpackURL: URL?) -> (url: URL, mode: String) {
+        if !useCoop && !useVietnamese {
+            return (sourceURL, "base-rom")
+        }
+        let basePrepared: (url: URL, mode: String) = useCoop
+            ? prepareUniversalCoopRom(sourceURL: sourceURL, cacheDir: cacheDir)
+            : (sourceURL, "base-rom")
+
+        guard useVietnamese, let vpackURL = vpackURL, FileManager.default.fileExists(atPath: vpackURL.path) else {
+            return basePrepared
+        }
+
+        let attr = try? FileManager.default.attributesOfItem(atPath: basePrepared.url.path)
+        let fSize = (attr?[.size] as? UInt64) ?? 0
+        let mtime = Int(((attr?[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
+        let vpAttr = try? FileManager.default.attributesOfItem(atPath: vpackURL.path)
+        let vpSize = (vpAttr?[.size] as? UInt64) ?? 0
+
+        let variantTag = useCoop ? "coop-vi" : "raw-vi"
+        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v222"
+        let destURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).nds")
+        let metaURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).meta")
+
+        if FileManager.default.fileExists(atPath: destURL.path),
+           let savedSig = try? String(contentsOf: metaURL, encoding: .utf8),
+           savedSig == sig {
+            return (destURL, variantTag)
+        }
+
+        let tmpURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).tmp.nds")
+        try? FileManager.default.removeItem(at: tmpURL)
+        do {
+            try FileManager.default.copyItem(at: basePrepared.url, to: tmpURL)
+            let ok = applyVietnameseVpackInPlace(romURL: tmpURL, vpackURL: vpackURL)
+            guard ok else {
+                try? FileManager.default.removeItem(at: tmpURL)
+                return basePrepared
+            }
+            try? FileManager.default.removeItem(at: destURL)
+            try FileManager.default.moveItem(at: tmpURL, to: destURL)
+            try? Data(sig.utf8).write(to: metaURL, options: .atomic)
+            return (destURL, variantTag)
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return basePrepared
+        }
+    }
+
+    private static func applyVietnameseVpackInPlace(romURL: URL, vpackURL: URL) -> Bool {
+        guard let vpk = try? Data(contentsOf: vpackURL), vpk.count > 16,
+              String(data: vpk.subdata(in: 0..<4), encoding: .ascii) == "VPKZ" else { return false }
+        let rawLen = Int(readU32LE(vpk, 4))
+        guard rawLen > 16 && rawLen < 16_777_216 else { return false }
+
+        var payload = Data(count: rawLen)
+        let decodedBytes: Int = vpk.withUnsafeBytes { srcRaw in
+            payload.withUnsafeMutableBytes { dstRaw in
+                guard let srcPtr = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let dstPtr = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                return compression_decode_buffer(dstPtr, rawLen, srcPtr + 8, vpk.count - 8, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard decodedBytes == rawLen,
+              String(data: payload.subdata(in: 0..<4), encoding: .ascii) == "VPK1" else { return false }
+
+        guard let fh = try? FileHandle(forUpdating: romURL) else { return false }
+        defer { try? fh.close() }
+        do {
+            try fh.seek(toOffset: 0)
+            let hdr = fh.readData(ofLength: 0x200)
+            guard hdr.count == 0x200 else { return false }
+            let fntOff = UInt64(readU32LE(hdr, 0x40))
+            let fntSize = Int(readU32LE(hdr, 0x44))
+            let fatOff = UInt64(readU32LE(hdr, 0x48))
+            let fatSize = Int(readU32LE(hdr, 0x4C))
+            try fh.seek(toOffset: fntOff)
+            let fnt = fh.readData(ofLength: fntSize)
+            try fh.seek(toOffset: fatOff)
+            var fat = fh.readData(ofLength: fatSize)
+            let paths = resolveNitroPaths(fnt: fnt)
+            let fatCount = fat.count / 8
+            let fileSize = Int((try? FileManager.default.attributesOfItem(atPath: romURL.path)[.size] as? UInt64) ?? 0)
+
+            func maxCap(_ fid: Int, _ oldStart: Int, _ oldEnd: Int) -> Int {
+                var nextStart = fileSize
+                for i in 0..<fatCount where i != fid {
+                    let s = Int(readU32LE(fat, i * 8))
+                    if s >= oldEnd && s < nextStart { nextStart = s }
+                }
+                return max(oldEnd - oldStart, nextStart - oldStart)
+            }
+
+            var pos = 4
+            let narcCount = Int(readU32LE(payload, pos)); pos += 4
+            var patched = 0
+
+            for _ in 0..<narcCount {
+                guard pos + 2 <= payload.count else { break }
+                let pLen = Int(readU16LE(payload, pos)); pos += 2
+                guard pos + pLen + 4 <= payload.count else { break }
+                let narcPath = String(data: payload.subdata(in: pos..<(pos + pLen)), encoding: .utf8) ?? ""; pos += pLen
+                let entryCount = Int(readU32LE(payload, pos)); pos += 4
+
+                var reps: [(Int, Data)] = []
+                reps.reserveCapacity(entryCount)
+                for _ in 0..<entryCount {
+                    guard pos + 8 <= payload.count else { break }
+                    let idx = Int(readU32LE(payload, pos)); pos += 4
+                    let len = Int(readU32LE(payload, pos)); pos += 4
+                    guard pos + len <= payload.count else { break }
+                    reps.append((idx, payload.subdata(in: pos..<(pos + len))))
+                    pos += len
+                }
+
+                guard let fid = paths[narcPath] else { continue }
+                let oldStart = Int(readU32LE(fat, fid * 8))
+                let oldEnd = Int(readU32LE(fat, fid * 8 + 4))
+                try fh.seek(toOffset: UInt64(oldStart))
+                let origNarc = fh.readData(ofLength: oldEnd - oldStart)
+                guard var files = parseNarc(origNarc) else { continue }
+
+                for (idx, data) in reps where idx < files.count {
+                    files[idx] = data
+                }
+                let newNarc = buildNarc(files, original: origNarc)
+                if newNarc.count > maxCap(fid, oldStart, oldEnd) { continue }
+
+                try fh.seek(toOffset: UInt64(oldStart))
+                fh.write(newNarc)
+                var fatEntry = Data(count: 8)
+                writeU32LE(&fatEntry, 0, UInt32(oldStart))
+                writeU32LE(&fatEntry, 4, UInt32(oldStart + newNarc.count))
+                try fh.seek(toOffset: fatOff + UInt64(fid * 8))
+                fh.write(fatEntry)
+                fat.replaceSubrange((fid * 8)..<(fid * 8 + 8), with: fatEntry)
+                patched += 1
+            }
+            try fh.synchronize()
+            return patched > 0
+        } catch {
+            return false
         }
     }
 

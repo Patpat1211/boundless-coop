@@ -26,6 +26,9 @@ jobs:
           if [ -f patches/boundless-black-2-v1.0.8-coop.bps ]; then
             cp patches/boundless-black-2-v1.0.8-coop.bps ios-app/WebBundle/patches/
           fi
+          if [ -f patches/boundless-black-2-vi.vpack ]; then
+            cp patches/boundless-black-2-vi.vpack ios-app/WebBundle/patches/
+          fi
 
       - name: Generate Xcode project via XcodeGen
         run: |

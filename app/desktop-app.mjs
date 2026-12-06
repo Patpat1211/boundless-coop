@@ -14,7 +14,7 @@ import {
 import { dsvToSav, savToDsv, detectSaveFormat, saveRawSha256 } from '../src/save/save-converter.mjs';
 import { AtomicBattleLedger } from '../src/save/atomic-battle-ledger.mjs';
 import { applyBpsPatch, sha256Hex } from '../src/rom/bps-patcher.mjs';
-import { applyDynamicBoundlessCoopPatchToFile } from '../src/rom/dynamic-coop-patcher.mjs';
+import { applyDynamicBoundlessCoopPatchToFile, applyVietnameseVpackInPlace } from '../src/rom/dynamic-coop-patcher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -101,17 +101,18 @@ export async function startDesktopAppInstance(opts = {}) {
   }
 
   let cachedRomInfo = null;
-  function resolveDesktopRom(useRaw = false) {
-    // Find any .nds in ROOT_DIR (supports v1.0.9, v1.0.8, etc., sorted newest/highest version first!)
+  function resolveDesktopRom(useRaw = false, useVi = true) {
     const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
     if (!rootFiles.length) return null;
     const srcRom = path.join(ROOT_DIR, rootFiles[0]);
     const st = fs.statSync(srcRom);
     const baseName = path.basename(rootFiles[0], path.extname(rootFiles[0]));
+    const vpackPath = path.join(ROOT_DIR, 'patches', 'boundless-black-2-vi.vpack');
+    const hasVpack = useVi && fs.existsSync(vpackPath);
 
-    if (useRaw) {
+    if (useRaw && !hasVpack) {
       return {
-        sig: `${rootFiles[0]}|raw`,
+        sig: `${rootFiles[0]}|raw|en`,
         targetPath: srcRom,
         name: `${baseName} (ROM gốc)`,
         fileSize: st.size,
@@ -120,29 +121,39 @@ export async function startDesktopAppInstance(opts = {}) {
       };
     }
 
-    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|v221`;
+    const vpSize = hasVpack ? fs.statSync(vpackPath).size : 0;
+    const variant = `${useRaw ? 'raw' : 'coop'}-${hasVpack ? 'vi' : 'en'}`;
+    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v222`;
     if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
       return cachedRomInfo;
     }
 
     fs.mkdirSync(path.join(ROOT_DIR, 'artifacts'), { recursive: true });
-    const cachedTarget = path.join(ROOT_DIR, 'artifacts', `${baseName}-coop-ready.nds`);
+    const cachedTarget = path.join(ROOT_DIR, 'artifacts', `${baseName}-${variant}.nds`);
     const metaFile = `${cachedTarget}.meta`;
     if (!fs.existsSync(cachedTarget) || !fs.existsSync(metaFile) || fs.readFileSync(metaFile, 'utf8') !== sig) {
-      applyDynamicBoundlessCoopPatchToFile(srcRom, cachedTarget);
+      if (useRaw) {
+        fs.copyFileSync(srcRom, cachedTarget);
+      } else {
+        applyDynamicBoundlessCoopPatchToFile(srcRom, cachedTarget);
+      }
+      if (hasVpack) {
+        applyVietnameseVpackInPlace(cachedTarget, vpackPath);
+      }
       fs.writeFileSync(metaFile, sig);
     }
 
     const targetPath = fs.existsSync(cachedTarget) ? cachedTarget : srcRom;
     const fileSize = fs.statSync(targetPath).size;
+    const tag = [useRaw ? 'ROM gốc' : 'Co-op', hasVpack ? 'Tiếng Việt' : null].filter(Boolean).join(' · ');
 
     cachedRomInfo = {
       sig,
       targetPath,
-      name: `${baseName} (Co-op)`,
+      name: `${baseName} (${tag})`,
       fileSize,
       bootSize: fileSize,
-      mode: 'coop-patched-copy'
+      mode: variant
     };
     return cachedRomInfo;
   }
@@ -186,7 +197,7 @@ export async function startDesktopAppInstance(opts = {}) {
     }
 
     if (url.pathname === '/api/rom-meta' && req.method === 'GET') {
-      const info = resolveDesktopRom(url.searchParams.get('raw') === '1');
+      const info = resolveDesktopRom(url.searchParams.get('raw') === '1', url.searchParams.get('lang') !== 'en');
       if (!info) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'LOCAL_ROM_NOT_FOUND' }));
@@ -198,7 +209,7 @@ export async function startDesktopAppInstance(opts = {}) {
     }
 
     if (url.pathname === '/api/rom-chunk' && req.method === 'GET') {
-      const info = resolveDesktopRom(url.searchParams.get('raw') === '1');
+      const info = resolveDesktopRom(url.searchParams.get('raw') === '1', url.searchParams.get('lang') !== 'en');
       if (!info) {
         res.writeHead(404);
         res.end();

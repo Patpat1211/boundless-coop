@@ -4,8 +4,8 @@ options:
   deploymentTarget:
     iOS: "15.0"
 settings:
-  MARKETING_VERSION: "2.2.1"
-  CURRENT_PROJECT_VERSION: "8"
+  MARKETING_VERSION: "2.2.2"
+  CURRENT_PROJECT_VERSION: "9"
 targets:
   BoundlessCoop:
     type: application

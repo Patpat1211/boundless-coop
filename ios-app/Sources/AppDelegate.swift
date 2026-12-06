@@ -66,12 +66,62 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
             DispatchQueue.main.async { [weak self] in
                 self?.controller?.presentNativeDocumentPicker(mode: mode)
             }
+        } else if message.name == "textInputFocus" {
+            let editing = (message.body as? Bool) ?? false
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?.setTextInputEditing(editing)
+            }
         }
     }
 }
 
-final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
-    private var webView: WKWebView!
+final class GameWebView: WKWebView {
+    var isEditingTextInput: Bool = false
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if !isEditingTextInput {
+            return false
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    @available(iOS 16.0, *)
+    override func buildMenu(with builder: UIMenuBuilder) {
+        if !isEditingTextInput {
+            builder.remove(menu: .lookup)
+            builder.remove(menu: .share)
+            builder.remove(menu: .standardEdit)
+            builder.remove(menu: .replace)
+            builder.remove(menu: .format)
+            return
+        }
+        super.buildMenu(with: builder)
+    }
+
+    override func didAddSubview(_ subview: UIView) {
+        super.didAddSubview(subview)
+        suppressSelectionGestures(in: subview)
+    }
+
+    func suppressSelectionGestures(in root: UIView) {
+        if let recognizers = root.gestureRecognizers {
+            for gr in recognizers {
+                let cls = String(describing: type(of: gr))
+                if cls.contains("Highlight") || cls.contains("VariableDelayLoupe") || cls.contains("LongPress") {
+                    if let lp = gr as? UILongPressGestureRecognizer, lp.minimumPressDuration >= 0.35 {
+                        lp.isEnabled = false
+                    }
+                }
+            }
+        }
+        for child in root.subviews {
+            suppressSelectionGestures(in: child)
+        }
+    }
+}
+
+final class CoopViewController: UIViewController, UIDocumentPickerDelegate, WKNavigationDelegate {
+    private var webView: GameWebView!
     private let localServer = LocalAppServer()
     private let bridge = NativeBridge()
     private var pendingPickerMode: String = "rom"
@@ -89,13 +139,40 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
         let userContent = WKUserContentController()
         userContent.add(bridge, name: "haptic")
         userContent.add(bridge, name: "nativePicker")
+        userContent.add(bridge, name: "textInputFocus")
+
+        let noSelectJs = """
+        (function(){
+          var s = document.createElement('style');
+          s.textContent = '* { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; -webkit-tap-highlight-color: transparent !important; } input, textarea, select { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';
+          (document.head || document.documentElement).appendChild(s);
+          function isEd(el){ return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable); }
+          document.addEventListener('focusin', function(e){
+            try { window.webkit.messageHandlers.textInputFocus.postMessage(isEd(e.target)); } catch(_){}
+          }, true);
+          document.addEventListener('focusout', function(){
+            setTimeout(function(){
+              try { window.webkit.messageHandlers.textInputFocus.postMessage(isEd(document.activeElement)); } catch(_){}
+            }, 30);
+          }, true);
+          document.addEventListener('selectionchange', function(){
+            if (!isEd(document.activeElement)) {
+              var sel = window.getSelection && window.getSelection();
+              if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+            }
+          });
+        })();
+        """
+        userContent.addUserScript(WKUserScript(source: noSelectJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
         let config = WKWebViewConfiguration()
         config.userContentController = userContent
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        webView = WKWebView(frame: .zero, configuration: config)
+        webView = GameWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = self
+        webView.allowsLinkPreview = false
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
@@ -104,6 +181,7 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
         webView.backgroundColor = bg
         webView.scrollView.backgroundColor = bg
         view.addSubview(webView)
+        webView.suppressSelectionGestures(in: webView)
 
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -118,6 +196,22 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate {
 
         NotificationCenter.default.addObserver(self, selector: #selector(onWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onThermalStateChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+    }
+
+    @objc private func onThermalStateChanged() {
+        let level = ProcessInfo.processInfo.thermalState.rawValue
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.__onThermalState && window.__onThermalState(\(level));", completionHandler: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        self.webView.suppressSelectionGestures(in: self.webView)
+    }
+
+    func setTextInputEditing(_ editing: Bool) {
+        webView?.isEditingTextInput = editing
     }
 
     func presentNativeDocumentPicker(mode: String) {

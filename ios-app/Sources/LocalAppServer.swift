@@ -153,7 +153,8 @@ final class LocalAppServer {
 
         if path == "/api/rom-meta" && req.method == "GET" {
             let useRaw = (query["raw"] == "1")
-            guard let prepared = resolvePreparedRom(useRaw: useRaw) else {
+            let useVi = (query["lang"] != "en")
+            guard let prepared = resolvePreparedRom(useRaw: useRaw, useVi: useVi) else {
                 sendJsonResponse(fd: fd, status: 404, obj: ["ok": false, "error": "NO_LOCAL_ROM"])
                 return
             }
@@ -169,7 +170,8 @@ final class LocalAppServer {
 
         if path == "/api/rom-chunk" && req.method == "GET" {
             let useRaw = (query["raw"] == "1")
-            guard let prepared = resolvePreparedRom(useRaw: useRaw),
+            let useVi = (query["lang"] != "en")
+            guard let prepared = resolvePreparedRom(useRaw: useRaw, useVi: useVi),
                   let handle = try? FileHandle(forReadingFrom: prepared.url) else {
                 sendRawResponse(fd: fd, status: "404 Not Found", mime: "text/plain", body: Data())
                 return
@@ -418,7 +420,7 @@ final class LocalAppServer {
         romPrepLock.unlock()
     }
 
-    private func resolvePreparedRom(useRaw: Bool = false) -> PreparedRomInfo? {
+    private func resolvePreparedRom(useRaw: Bool = false, useVi: Bool = true) -> PreparedRomInfo? {
         romPrepLock.lock()
         defer { romPrepLock.unlock() }
 
@@ -430,26 +432,22 @@ final class LocalAppServer {
             return nil
         }
 
-        if useRaw {
-            let fSize = Int(srcSize)
-            return PreparedRomInfo(
-                url: ndsUrl,
-                displayName: "\(ndsUrl.deletingPathExtension().lastPathComponent) (ROM gốc)",
-                fileSize: fSize,
-                bootSize: fSize,
-                mode: "base-rom"
-            )
-        }
-
         let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|v221"
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v222"
 
         // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
         if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {
             return hit.info
         }
 
-        let result = RomAndSaveUtils.prepareUniversalCoopRom(sourceURL: ndsUrl, cacheDir: cachesDir)
+        let vpackUrl = Bundle.main.resourceURL?.appendingPathComponent("WebBundle/patches/boundless-black-2-vi.vpack")
+        let result = RomAndSaveUtils.prepareLocalizedRom(
+            sourceURL: ndsUrl,
+            cacheDir: cachesDir,
+            useCoop: !useRaw,
+            useVietnamese: useVi,
+            vpackURL: vpackUrl
+        )
         let serveUrl = result.url
         let mode = result.mode
 
@@ -462,9 +460,10 @@ final class LocalAppServer {
         let bootSize = fileSize
 
         let cleanBaseName = ndsUrl.deletingPathExtension().lastPathComponent
+        let tag = [useRaw ? "ROM gốc" : "Co-op", useVi ? "Tiếng Việt" : nil].compactMap { $0 }.joined(separator: " · ")
         let info = PreparedRomInfo(
             url: serveUrl,
-            displayName: mode == "coop-patched-copy" ? "\(cleanBaseName) (Co-op)" : ndsUrl.lastPathComponent,
+            displayName: "\(cleanBaseName) (\(tag))",
             fileSize: fileSize,
             bootSize: bootSize,
             mode: mode
