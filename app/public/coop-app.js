@@ -3678,14 +3678,20 @@ async function transmitInitiatorBattleSnapshot(ls) {
     const start = seq * SNAPSHOT_CHUNK_BYTES;
     const end = Math.min(payload.length, start + SNAPSHOT_CHUNK_BYTES);
     const b64 = bytesToBase64(payload.subarray(start, end));
-    await sendP2p({
+    const chunkPayload = {
       type: 'BATTLE_SNAPSHOT_CHUNK',
       battleId: ls.battleId,
       seq,
       b64
-    });
+    };
+    const r = await sendP2p(chunkPayload).catch(() => null);
+    if (!r || !r.ok) {
+      await new Promise(res => setTimeout(res, 25));
+      await sendP2p(chunkPayload).catch(() => {});
+    }
     const pct = Math.round(((seq + 1) / totalChunks) * 100);
     document.getElementById('coopBattleLiveText').textContent = `🔄 Đồng bộ trận 3D: ${pct}%...`;
+    if ((seq & 3) === 3) await new Promise(res => setTimeout(res, 0));
   }
 
   ls.preparedSnapshot = null;
@@ -4221,9 +4227,12 @@ window.addEventListener('pagehide', () => {
   }
 });
 
+const FAST_NATIVE_SEND_TYPES = new Set(['OVERWORLD_STATE', 'BATTLE_CLIENT_ACTION', 'BATTLE_INPUT_SLICE', 'APP_STATE']);
+
 function sendP2p(payload) {
-  // Ultra-fast zero-socket direct native bridge on iOS (0.03ms in-memory vs 4ms HTTP/TCP handshake + TIME_WAIT!)
-  if (window.webkit?.messageHandlers?.roomSend) {
+  // Use zero-socket direct native bridge on iOS ONLY for small real-time packets (<4KB);
+  // Keep awaited HTTP POST backpressure for large BATTLE_SNAPSHOT_* chunks so XPC & TCP buffers NEVER overflow!
+  if (window.webkit?.messageHandlers?.roomSend && payload && FAST_NATIVE_SEND_TYPES.has(payload.type)) {
     try {
       window.webkit.messageHandlers.roomSend.postMessage(payload);
       return Promise.resolve({ ok: true });
