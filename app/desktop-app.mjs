@@ -191,7 +191,7 @@ export async function startDesktopAppInstance(opts = {}) {
 
     const vpSize = hasVpack ? fs.statSync(vpackPath).size : 0;
     const variant = `${useRaw ? 'raw' : 'coop'}-${hasVpack ? 'vi' : 'en'}`;
-    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v240`;
+    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v250`;
     if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
       return cachedRomInfo;
     }

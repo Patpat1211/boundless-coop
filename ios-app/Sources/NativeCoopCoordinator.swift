@@ -63,6 +63,11 @@ final class NativeCoopCoordinator: NSObject {
 
     var isHosting: Bool { hostListenFd >= 0 }
     var currentHostPort: UInt16? { hostListenFd >= 0 ? hostPort : nil }
+    var inActiveBattle: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeBattle != nil
+    }
 
     func startDiscoveryListener(port: UInt16 = 7778) {
         guard udpListenFd < 0 else { return }
@@ -287,45 +292,70 @@ final class NativeCoopCoordinator: NSObject {
             if var m = members[pid], m.fd == fd {
                 m.connected = false
                 members[pid] = m
-                if let inv = pendingInvite,
-                   let initId = inv["initiatorId"] as? String,
-                   let eligible = inv["eligibleIds"] as? [String],
-                   (initId == pid || eligible.contains(pid)) {
-                    let invId = (inv["inviteId"] as? String) ?? ""
-                    pendingInvite = nil
-                    inviteResponses = [:]
-                    for tid in eligible where tid != pid {
-                        if let t = members[tid], t.connected && t.fd >= 0 {
-                            writeJson(fd: t.fd, ["type": "BATTLE_INVITE_EXPIRED", "inviteId": invId])
-                        }
-                    }
-                    if initId != pid, let initM = members[initId], initM.connected && initM.fd >= 0 {
-                        writeJson(fd: initM.fd, ["type": "BATTLE_INVITE_ALL_DECLINED", "canFallbackSolo": true])
-                    }
-                }
-                if let b = activeBattle,
-                   let bId = b["battleId"] as? String,
-                   let parts = b["participants"] as? [String],
-                   parts.contains(pid) {
-                    for p in parts where p != pid {
-                        if let other = members[p], other.connected && other.fd >= 0 {
-                            writeJson(fd: other.fd, [
-                                "type": "BATTLE_SAFE_ABORT",
-                                "battleId": bId,
-                                "code": "PEER_DISCONNECTED",
-                                "message": "\(m.name) bị mất kết nối giữa trận."
-                            ])
-                        }
-                    }
-                    activeBattle = nil
-                    battleLockstepReady = []
-                }
+                abortBattleAndInviteForPlayerUnlocked(
+                    pid: pid,
+                    playerName: m.name,
+                    code: "PEER_DISCONNECTED",
+                    message: "\(m.name) bị mất kết nối giữa trận."
+                )
                 let snap = serializeRoomUnlocked()
                 broadcastUnlocked(["type": "ROOM_SNAPSHOT", "reason": "player_disconnected", "room": snap])
             }
             lock.unlock()
         }
         close(fd)
+    }
+
+    private func promoteWaitingMembersUnlocked() {
+        guard activeBattle == nil else { return }
+        var used = Set(members.values.compactMap { ($0.role != "waiting" && $0.connected) ? $0.slot : nil })
+        for (k, var m) in members where m.role == "waiting" && m.connected {
+            if let freeSlot = (0..<Self.maxPlayers).first(where: { !used.contains($0) }) {
+                m.role = "guest"
+                m.slot = freeSlot
+                members[k] = m
+                used.insert(freeSlot)
+            }
+        }
+    }
+
+    private func abortBattleAndInviteForPlayerUnlocked(pid: String, playerName: String, code: String, message: String) {
+        if let inv = pendingInvite,
+           let initId = inv["initiatorId"] as? String,
+           let eligible = inv["eligibleIds"] as? [String],
+           (initId == pid || eligible.contains(pid)) {
+            let invId = (inv["inviteId"] as? String) ?? ""
+            pendingInvite = nil
+            inviteResponses = [:]
+            for tid in eligible where tid != pid {
+                if let t = members[tid], t.connected && t.fd >= 0 {
+                    writeJson(fd: t.fd, ["type": "BATTLE_INVITE_EXPIRED", "inviteId": invId])
+                }
+            }
+            if initId != pid, let initM = members[initId], initM.connected && initM.fd >= 0 {
+                writeJson(fd: initM.fd, ["type": "BATTLE_INVITE_ALL_DECLINED", "canFallbackSolo": true])
+            }
+        }
+        if let b = activeBattle,
+           let bId = b["battleId"] as? String,
+           let parts = b["participants"] as? [String],
+           parts.contains(pid) {
+            for p in parts where p != pid {
+                if let other = members[p], other.connected && other.fd >= 0 {
+                    writeJson(fd: other.fd, [
+                        "type": "BATTLE_SAFE_ABORT",
+                        "battleId": bId,
+                        "code": code,
+                        "message": message
+                    ])
+                }
+            }
+            activeBattle = nil
+            battleLockstepReady = []
+            battleStageLoaded = []
+            battleSelections = [:]
+            promoteWaitingMembersUnlocked()
+        }
     }
 
     private func processHostHello(fd: Int32, msg: [String: Any]) -> String? {
@@ -360,6 +390,11 @@ final class NativeCoopCoordinator: NSObject {
             return existing.playerId
         }
 
+        // Evict disconnected non-host ghost records so force-quit guests can always rejoin cleanly!
+        if members.count >= Self.maxPlayers {
+            let staleIds = members.values.filter { !$0.connected && $0.role != "host" }.map { $0.playerId }
+            for sid in staleIds { members.removeValue(forKey: sid) }
+        }
         if members.count >= Self.maxPlayers {
             writeJson(fd: fd, ["type": "REJECT", "code": "ROOM_FULL", "message": "Phòng đã đủ tối đa 3 người chơi."])
             close(fd)
@@ -369,7 +404,7 @@ final class NativeCoopCoordinator: NSObject {
         let midBattle = activeBattle != nil
         var assignedSlot: Int? = nil
         if !midBattle {
-            let used = Set(members.values.compactMap { $0.role != "waiting" ? $0.slot : nil })
+            let used = Set(members.values.compactMap { ($0.role != "waiting" && $0.connected) ? $0.slot : nil })
             assignedSlot = (0..<Self.maxPlayers).first { !used.contains($0) }
             if assignedSlot == nil {
                 writeJson(fd: fd, ["type": "REJECT", "code": "ROOM_FULL", "message": "Phòng đã đủ tối đa 3 người chơi."])
@@ -421,6 +456,13 @@ final class NativeCoopCoordinator: NSObject {
 
         switch t {
         case "LEAVE_ROOM":
+            let leavingName = sender.name
+            abortBattleAndInviteForPlayerUnlocked(
+                pid: pid,
+                playerName: leavingName,
+                code: "PEER_LEFT",
+                message: "\(leavingName) đã rời phòng Co-op."
+            )
             close(sender.fd)
             members.removeValue(forKey: pid)
             let snap = serializeRoomUnlocked()
@@ -587,6 +629,10 @@ final class NativeCoopCoordinator: NSObject {
                 b["phase"] = "IN_TURN"
                 b["turn"] = 1
                 activeBattle = b
+                let initId = (b["initiatorId"] as? String) ?? (parts.first ?? "")
+                if let initM = members[initId], initM.connected && initM.fd >= 0 {
+                    writeJson(fd: initM.fd, ["type": "BATTLE_SNAPSHOT_START", "battleId": bId])
+                }
                 for p in parts { if let m = members[p] { writeJson(fd: m.fd, ["type": "BATTLE_START_TURN", "battleId": bId, "turn": 1, "capturedWildSlots": Array(capturedWildSlots)]) } }
             }
 
@@ -711,6 +757,11 @@ final class NativeCoopCoordinator: NSObject {
             }
             activeBattle = nil
             battleLockstepReady = []
+            battleStageLoaded = []
+            battleSelections = [:]
+            promoteWaitingMembersUnlocked()
+            let snap = serializeRoomUnlocked()
+            broadcastUnlocked(["type": "ROOM_SNAPSHOT", "reason": "battle_aborted", "room": snap])
 
         case "BATTLE_CLIENT_FINISH":
             // Real 3D DS battle finished natively inside emulator! Commit independent save receipt.
@@ -739,6 +790,12 @@ final class NativeCoopCoordinator: NSObject {
                 }
             }
             activeBattle = nil
+            battleLockstepReady = []
+            battleStageLoaded = []
+            battleSelections = [:]
+            promoteWaitingMembersUnlocked()
+            let snap = serializeRoomUnlocked()
+            broadcastUnlocked(["type": "ROOM_SNAPSHOT", "reason": "battle_finished", "room": snap])
 
         default:
             break
@@ -874,6 +931,22 @@ final class NativeCoopCoordinator: NSObject {
     }
 
     func leaveAll() {
+        let wasHost = hostListenFd >= 0
+        if wasHost {
+            lock.lock()
+            if let inv = pendingInvite, let invId = inv["inviteId"] as? String {
+                broadcastUnlocked(["type": "BATTLE_INVITE_EXPIRED", "inviteId": invId])
+            }
+            if let b = activeBattle, let bId = b["battleId"] as? String {
+                broadcastUnlocked([
+                    "type": "BATTLE_SAFE_ABORT",
+                    "battleId": bId,
+                    "code": "HOST_CLOSED",
+                    "message": "Chủ phòng đã đóng phòng Co-op — đã khôi phục lại thế giới của bạn."
+                ])
+            }
+            lock.unlock()
+        }
         if clientFd >= 0 {
             writeJson(fd: clientFd, ["type": "LEAVE_ROOM"])
             close(clientFd)
@@ -889,6 +962,9 @@ final class NativeCoopCoordinator: NSObject {
         members.removeAll()
         activeBattle = nil
         pendingInvite = nil
+        battleLockstepReady = []
+        battleStageLoaded = []
+        battleSelections = [:]
         lock.unlock()
     }
 
@@ -905,8 +981,14 @@ final class NativeCoopCoordinator: NSObject {
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.send(fd, ptr + sent, raw.count - sent, 0)
-                if n <= 0 { break }
-                sent += n
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && (errno == EINTR || errno == EAGAIN) {
+                    usleep(1000)
+                    continue
+                } else {
+                    break
+                }
             }
         }
     }

@@ -368,7 +368,12 @@ export class CoopRoomHost extends EventEmitter {
           }
         }
 
-        // New joiner: enforce total room capacity (active + waiting <= MAX_ACTIVE_PLAYERS)
+        // New joiner: prune disconnected non-host ghosts before enforcing capacity so force-quit guests can always rejoin!
+        if (this.players.size >= MAX_ACTIVE_PLAYERS) {
+          for (const [gid, gp] of [...this.players.entries()]) {
+            if (!gp.connected && gp.role !== 'host') this.players.delete(gid);
+          }
+        }
         if (this.players.size >= MAX_ACTIVE_PLAYERS) {
           sendJson(socket, { type: 'REJECT', code: 'ROOM_FULL', message: 'Phòng đã đủ tối đa 3 người chơi.' });
           socket.end();
@@ -880,6 +885,14 @@ export class CoopRoomHost extends EventEmitter {
     if (b.participants.every(pid => b.stageLoaded.has(pid))) {
       b.phase = 'IN_TURN';
       b.turn = 1;
+      const initId = b.initiatorId || b.participants[0];
+      const initPlayer = this.players.get(initId);
+      if (initPlayer?.socket) {
+        sendJson(initPlayer.socket, {
+          type: 'BATTLE_SNAPSHOT_START',
+          battleId: b.battleId
+        });
+      }
       for (const pid of b.participants) {
         const p = this.players.get(pid);
         if (p?.socket) {
@@ -1171,11 +1184,23 @@ export class CoopRoomHost extends EventEmitter {
   }
 
   _onPlayerTemporarilyDisconnected(p) {
-    // If someone disconnects while selecting teams (before battle starts), cancel preparation cleanly so nobody hangs!
-    if (this.activeBattle && (this.activeBattle.phase === 'TEAM_SELECT' || this.activeBattle.phase === 'LOADING_STAGE')) {
-      if (this.activeBattle.participants.includes(p.playerId)) {
-        this._abortActiveBattle('PEER_LEFT_DURING_PREP', `${p.name} đã ngắt kết nối khi đang chuẩn bị đội hình.`);
+    // Cancel pending invite immediately if initiator or eligible peer disconnects
+    if (this.pendingInvite && (this.pendingInvite.initiatorId === p.playerId || this.pendingInvite.eligibleIds.includes(p.playerId))) {
+      const inv = this.pendingInvite;
+      this.pendingInvite = null;
+      for (const tid of inv.eligibleIds) {
+        if (tid === p.playerId) continue;
+        const t = this.players.get(tid);
+        if (t?.connected) sendJson(t.socket, { type: 'BATTLE_INVITE_EXPIRED', inviteId: inv.inviteId });
       }
+      if (inv.initiatorId !== p.playerId) {
+        const initP = this.players.get(inv.initiatorId);
+        if (initP?.connected) sendJson(initP.socket, { type: 'BATTLE_INVITE_ALL_DECLINED', canFallbackSolo: true });
+      }
+    }
+    // Abort active battle cleanly so remaining player never hangs!
+    if (this.activeBattle && this.activeBattle.participants.includes(p.playerId)) {
+      this._abortActiveBattle('PEER_DISCONNECTED', `${p.name} bị mất kết nối giữa trận.`);
     }
   }
 

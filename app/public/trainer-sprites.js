@@ -381,7 +381,8 @@ export function renderCoopBattleIntroOverlay(overlayCanvas, topRgba, ls) {
   const dt = ls.introTick - ls.p1BackSeenFrame;
   if (dt < 0 || dt > 122) return;
 
-  // Render each Co-op partner (fieldPosition 1, and 2 for 3P Triple) beside Player 1
+  // Render each Co-op partner (fieldPosition 1, and 2 for 3P Triple) at EXACT 1:1 native DS scale beside Player 1!
+  // Zero fake extra Pokéball drawn: the DS already launches 2 (or 3) real Pokéballs in sync with both trainers' throws!
   const partners = ls.participants.slice(1);
   ctx.imageSmoothingEnabled = false;
 
@@ -391,29 +392,30 @@ export function renderCoopBattleIntroOverlay(overlayCanvas, topRgba, ls) {
     const sheet = requestBattleBackSprite(gender);
     if (!sheet) continue;
 
-    const scale = pIdx === 0 ? 0.88 : 0.78;
+    // Exact 1:1 native DS pixel scale & identical baseline to Player 1 (never smaller/shrunken!)
+    const scale = 1.0;
     const baseFootY = 192;
     let sprite = sheet.stand;
-    let baseX = 50 + pIdx * 40;
+    let baseX = 56 + pIdx * 44;
     let alpha = 1.0;
 
     if (dt < 12) {
       // Smooth slide-in from right-to-left alongside P1
       const t = dt / 12;
       const ease = 1 - Math.pow(1 - t, 3);
-      baseX = baseX + (1 - ease) * 46;
+      baseX = baseX + (1 - ease) * 44;
       alpha = Math.min(1, t * 1.4);
-    } else if (dt < 36) {
+    } else if (dt < 34) {
       sprite = sheet.stand;
-    } else if (dt < 62) {
-      // Arm raised holding Pokéball (in sync with P1's "Go!" windup!)
+    } else if (dt < 58) {
+      // Arm raised holding Pokéball in sync with P1's windup
       sprite = sheet.windup;
       baseX -= 8;
-    } else if (dt < 104) {
-      // Throw pose + glide off-left as Pokéball launches!
+    } else if (dt < 98) {
+      // Throw pose + slide smoothly off-left in lockstep with P1 as the 2 real DS Pokéballs launch!
       sprite = sheet.throwPose;
-      const throwT = (dt - 62) / 42;
-      baseX = baseX - 10 - throwT * 96;
+      const throwT = (dt - 58) / 40;
+      baseX = baseX - 10 - throwT * 108;
       if (throwT > 0.65) {
         alpha = Math.max(0, 1 - (throwT - 0.65) / 0.35);
       }
@@ -425,20 +427,20 @@ export function renderCoopBattleIntroOverlay(overlayCanvas, topRgba, ls) {
       const drawW = Math.round(sprite.width * scale);
       const drawH = Math.round(sprite.height * scale);
       const drawX = Math.round(baseX);
-      const drawY = Math.round(baseFootY - drawH + 10);
+      const drawY = Math.round(baseFootY - drawH);
 
       ctx.save();
       ctx.globalAlpha = alpha;
       ctx.drawImage(sprite, drawX, drawY, drawW, drawH);
 
       // Compact partner trainer name pill above head during Stand/Windup
-      if (dt < 68) {
+      if (dt < 62) {
         const label = String(ls.playerNames?.get(pid) || `P${pIdx + 2}`).slice(0, 10);
         ctx.font = 'bold 7px monospace';
         const tw = Math.ceil(ctx.measureText(label).width);
         const cx = drawX + Math.round(drawW * 0.44);
         const bx = Math.max(2, Math.min(254 - tw - 6, Math.round(cx - tw / 2 - 3)));
-        const by = Math.max(66, drawY + 6);
+        const by = Math.max(58, drawY + 4);
         ctx.fillStyle = 'rgba(10, 15, 28, 0.82)';
         ctx.fillRect(bx, by, tw + 6, 9);
         ctx.strokeStyle = gender === 1 ? '#f472b6' : '#38bdf8';
@@ -447,37 +449,6 @@ export function renderCoopBattleIntroOverlay(overlayCanvas, topRgba, ls) {
         ctx.fillStyle = '#f8fafc';
         ctx.fillText(label, bx + 3, by + 7);
       }
-      ctx.restore();
-    }
-
-    // Animated Pokéball parabolic arc from Partner's throwing hand onto Slot 1 (or Slot 2) battle platform!
-    if (dt >= 64 && dt <= 98) {
-      const bt = (dt - 64) / 34; // 0..1
-      const startX = 86 + pIdx * 34;
-      const startY = 122;
-      const endX = 114 + pIdx * 36;
-      const endY = 132 - pIdx * 6;
-      const bx = startX + (endX - startX) * bt;
-      const by = startY + (endY - startY) * bt - Math.sin(bt * Math.PI) * 52;
-      drawPixelPokeball(ctx, bx, by, 5.2 - bt * 0.8, bt * Math.PI * 5);
-    }
-
-    // Crisp Pokéball release light-burst flash on Partner's Pokémon platform!
-    if (dt >= 96 && dt <= 116) {
-      const ft = (dt - 96) / 20;
-      const fx = 114 + pIdx * 36;
-      const fy = 128 - pIdx * 6;
-      const rad = 6 + ft * 28;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, 1 - ft);
-      const grad = ctx.createRadialGradient(fx, fy, 1, fx, fy, rad);
-      grad.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
-      grad.addColorStop(0.45, 'rgba(253, 224, 71, 0.75)');
-      grad.addColorStop(1, 'rgba(253, 224, 71, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(fx, fy, rad, 0, Math.PI * 2);
-      ctx.fill();
       ctx.restore();
     }
   }

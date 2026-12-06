@@ -492,7 +492,7 @@ enum RomAndSaveUtils {
         let vpSize = (vpAttr?[.size] as? UInt64) ?? 0
 
         let variantTag = useCoop ? "coop-vi" : "raw-vi"
-        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v240"
+        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v250"
         let destURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).meta")
 

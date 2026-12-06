@@ -2,6 +2,14 @@ import createDesmume from '/core/nds.js';
 import { DualScreenRenderer } from './shader-display.js';
 import { renderRemotePlayersOverlay, renderCoopBattleIntroOverlay, warmTrainerBtxCache } from './trainer-sprites.js';
 import { SPECIES_NAMES, TRAINER_NAMES, ZONE_NAMES_STATIC } from './game-data.js';
+import {
+  loadSpeciesStatsTable,
+  getActiveLevelCap,
+  enforceLevelCapOnParty,
+  applyRadicalRedEnemyScaling
+} from './radical-tactics.js';
+
+loadSpeciesStatsTable('/species-stats.json');
 
 const KEY_BITS = {
   RIGHT: 1 << 0,
@@ -65,6 +73,7 @@ const defaultPrefs = {
   cpuEngine: 'jit',
   romMode: 'coop',
   gameLang: 'vi',
+  levelCap: true,
   portraitWidgets: {},   // widgetName -> { x, y, scale }
   landscapeWidgets: {}   // widgetName -> { x, y, scale }
 };
@@ -289,6 +298,15 @@ if (gameLangSelect) {
     prefs.gameLang = e.target.value;
     savePrefs();
     if (state.romLoaded) bootPreparedServerRom();
+  });
+}
+const chkLevelCap = document.getElementById('chkLevelCap');
+if (chkLevelCap) {
+  chkLevelCap.checked = prefs.levelCap !== false;
+  chkLevelCap.addEventListener('change', (e) => {
+    prefs.levelCap = e.target.checked;
+    savePrefs();
+    if (state.romLoaded && cachedRamDv) readGameProgressionFromRam(cachedRamDv);
   });
 }
 
@@ -1041,6 +1059,7 @@ async function persistGameSave(raw) {
 }
 
 function flushGameSave() {
+  if (state.inCoopLockstep || state.lockstep || state.coopBattleBackup) return Promise.resolve(true);
   if (gameSaveWrite) return gameSaveWrite;
   if (!gameSaveDirty) return Promise.resolve(true);
   gameSaveDirty = false;
@@ -1692,6 +1711,8 @@ function scanLiveBtlSetup(heap, dv) {
     if (p0 >= 0x02200000 && p0 < 0x023F0000 && p1 >= 0x02200000 && p1 < 0x023F0000) {
       const btlCompetitor = dv.getUint32(cand + 0x00, true);
       const btlStyle = dv.getUint32(cand + 0x04, true);
+      const p2 = dv.getUint32(cand + 0x2C, true);
+      const p3 = dv.getUint32(cand + 0x30, true);
       const trData1Ptr = dv.getUint32(cand + 0x4C, true);
       const trainerId = (trData1Ptr >= 0x02200000 && trData1Ptr < 0x023F0000)
         ? dv.getUint32(trData1Ptr - 0x02000000 + 4, true)
@@ -1699,10 +1720,18 @@ function scanLiveBtlSetup(heap, dv) {
       const party0Off = p0 - 0x02000000;
       const party1Off = p1 - 0x02000000;
       const enemyParty = readPartyAtOffset(heap, dv, party1Off);
-      const isWild = btlCompetitor === 0 || trData1Ptr === 0;
-      const trainerName = (!isWild && trainerId > 0) ? (TRAINER_NAMES[trainerId] || `Trainer #${trainerId}`) : '';
+      // BW2 btlCompetitor: 0=Wild, 1=Trainer, 2=BattleSubway, 3=Comm/Link, 4=DemoCapture (Bianca Route 19 tutorial!)
+      const isDemoOrFacility = btlCompetitor > 1;
+      const hasAiPartner = p2 >= 0x02200000 && p2 < 0x023F0000;
+      const hasSecondFoeParty = p3 >= 0x02200000 && p3 < 0x023F0000;
+      const isWild = btlCompetitor === 0;
+      const canCoop = !isDemoOrFacility && !hasAiPartner && !hasSecondFoeParty && btlStyle !== 3;
+      const trainerName = (!isWild && !isDemoOrFacility && trainerId > 0) ? (TRAINER_NAMES[trainerId] || `Trainer #${trainerId}`) : '';
       return {
         btlSetupOff: cand,
+        btlCompetitor,
+        isDemoOrFacility,
+        canCoop,
         kind: isWild ? 'wild' : 'trainer',
         btlStyle,
         trainerId,
@@ -1720,8 +1749,9 @@ function scanLiveBtlSetup(heap, dv) {
 function readGameProgressionFromRam(dv) {
   if (state.partyRamOff === null) return;
   // Verified Gen 5 BW2 offsets relative to SaveParty (0x18E00 -> 0x2534B4):
-  // Misc (+0x8300): Money u32 @ +0, Badges bitmask u8 @ +4
-  // KeySystem (+0xCA00): Active Difficulty u8 @ +0x34 (0=Normal, 1=Easy, 2=Challenge)
+  // Misc (+0x8300): Money u32 @ +0, Unova Badges bitmask u8 @ +4
+  // KeySystem (+0xCA00): u32 xorKey @ +0x28, Active Difficulty (XORed with xorKey) @ +0x5C:
+  //   0x00015657 = Easy Mode, 0x00035691 = Challenge Mode, 0x00031239 / 0 = Normal Mode
   const badgesOff = state.partyRamOff + 0x8304;
   if (badgesOff < 4 * 1024 * 1024) {
     let bMask = dv.getUint8(badgesOff);
@@ -1729,14 +1759,22 @@ function readGameProgressionFromRam(dv) {
     while (bMask) { count += bMask & 1; bMask >>>= 1; }
     state.gameBadges = count;
   }
-  const diffOff = state.partyRamOff + 0xCA5C;
-  if (diffOff < 4 * 1024 * 1024) {
-    const dCode = dv.getUint8(diffOff);
-    state.gameDifficulty = dCode === 1 ? 'Easy' : (dCode === 2 ? 'Challenge' : 'Normal');
+  const keySysBase = state.partyRamOff + 0xCA00;
+  if (keySysBase + 0x60 < 4 * 1024 * 1024) {
+    const xorKey = dv.getUint32(keySysBase + 0x28, true);
+    const diffVal = (dv.getUint32(keySysBase + 0x5C, true) ^ xorKey) >>> 0;
+    state.gameDifficulty = diffVal === 0x00015657 ? 'Easy' : (diffVal === 0x00035691 ? 'Challenge' : 'Normal');
   }
+  const zoneId = state.localOverworld?.zoneId || 0;
+  state.activeLevelCap = getActiveLevelCap(state.gameBadges, state.gameDifficulty, zoneId, prefs.levelCap !== false);
+
   const badgeEl = document.getElementById('gameDiffBadge');
   if (badgeEl) {
-    badgeEl.textContent = `Độ khó game: ${state.gameDifficulty} · ${state.gameBadges} Huy hiệu`;
+    const diffVi = state.gameDifficulty === 'Challenge'
+      ? 'Thử Thách (Radical)'
+      : (state.gameDifficulty === 'Easy' ? 'Dễ' : 'Thường');
+    const capTxt = state.activeLevelCap ? ` · Cap Lv.${state.activeLevelCap}` : '';
+    badgeEl.textContent = `Độ khó: ${diffVi} · ${state.gameBadges} Huy hiệu${capTxt}`;
   }
 }
 
@@ -1811,14 +1849,20 @@ function pollBw2Ram(forceParty = false) {
   };
 
   const hudTag = document.getElementById('hudLocationTag');
-  if (valid && state.myPlayerId && !inBattleOverlay && !state.lockstep) {
+  if (valid && !inBattleOverlay && !state.lockstep && (state.myPlayerId || state.activeLevelCap)) {
     hudTag.classList.remove('hidden');
-    const otherZonePeers = [...state.peersMap.values()]
-      .filter(p => p.overworld?.valid && p.overworld.zoneId !== zoneId)
-      .map(p => `${p.name}: ${p.overworld.placeName}`);
-    hudTag.textContent = otherZonePeers.length
-      ? `${placeName} · 👥 ${otherZonePeers.join(', ')}`
-      : `${placeName} (${tileX}, ${tileZ})`;
+    const capChip = state.activeLevelCap ? ` · Cap ${state.activeLevelCap}` : '';
+    if (state.myPlayerId) {
+      const otherZonePeers = [...state.peersMap.values()]
+        .filter(p => p.overworld?.valid && p.overworld.zoneId !== zoneId)
+        .map(p => `${p.name}: ${p.overworld.placeName}`);
+      hudTag.textContent = otherZonePeers.length
+        ? `${placeName}${capChip} · 👥 ${otherZonePeers.join(', ')}`
+        : `${placeName} (${tileX}, ${tileZ})${capChip}`;
+    } else {
+      const diffLbl = state.gameDifficulty === 'Challenge' ? 'Thử Thách' : 'Thường';
+      hudTag.textContent = `${diffLbl} · Cap Lv.${state.activeLevelCap}`;
+    }
   } else {
     hudTag.classList.add('hidden');
   }
@@ -1828,6 +1872,10 @@ function pollBw2Ram(forceParty = false) {
     locateSavePartyOff(dv);
   }
   if (state.partyRamOff !== null && (forceParty || frameCounter % 45 === 0) && !state.coopBattleBackup) {
+    readGameProgressionFromRam(dv);
+    if (!inBattleOverlay && !state.lockstep && state.activeLevelCap) {
+      enforceLevelCapOnParty(dv, state.partyRamOff, state.activeLevelCap, readFullPartyMon, writeFullPartyMon);
+    }
     const party = readPartyAtOffset(heap, dv, state.partyRamOff);
     if (party.length) {
       state.localParty = party;
@@ -1836,14 +1884,11 @@ function pollBw2Ram(forceParty = false) {
         previewEl.textContent = 'Đội hình thực trong game: ' + party.map(m => `${m.speciesName} Lv.${m.level} (${m.hp}/${m.maxHp})`).join(' · ');
       }
     }
-    readGameProgressionFromRam(dv);
   }
 }
 
 function checkBattleOverlayEdge() {
   if (!state.romLoaded || !state.core) return false;
-  // Zero overhead during offline Solo play when no Co-op session or backup is active!
-  if (!state.myPlayerId && !state.coopBattleBackup && !state.wasInBattleOverlay) return false;
   const heap = syncCachedHeapViews();
   const dv = cachedRamDv;
   if (!heap || !dv) return false;
@@ -1854,15 +1899,22 @@ function checkBattleOverlayEdge() {
   // Rising edge: DS game JUST loaded Battle Overlay 36 with live BtlSetup in RAM!
   if (!state.wasInBattleOverlay && inBattleNow) {
     state.wasInBattleOverlay = true;
-    if (state.myPlayerId && state.autoCoopPrompt && !state.activeBattle && !state.coopBattleBackup && !state.lockstep && state.peersMap.size > 0) {
+    const isCoopReady = Boolean(state.myPlayerId && state.autoCoopPrompt && !state.activeBattle && !state.coopBattleBackup && !state.lockstep && state.peersMap.size > 0);
+    const shouldScaleRadical = prefs.romMode !== 'raw' && !state.lockstep;
+    if (isCoopReady || shouldScaleRadical) {
       pollBw2Ram(true);
       const btlInfo = scanLiveBtlSetup(heap, dv);
       if (btlInfo) {
-        state.pendingEncounter = btlInfo;
-        state.encounterPaused = true;
-        resetAudioBuffer();
-        openEncounterChoiceModal(btlInfo);
-        return true; // Stop running further subframes immediately!
+        if (shouldScaleRadical && !btlInfo.isDemoOrFacility && btlInfo.kind === 'trainer') {
+          applyRadicalRedEnemyScaling(dv, btlInfo, state.gameDifficulty || 'Normal', readFullPartyMon, writeFullPartyMon);
+        }
+        if (isCoopReady && btlInfo.canCoop) {
+          state.pendingEncounter = btlInfo;
+          state.encounterPaused = true;
+          resetAudioBuffer();
+          openEncounterChoiceModal(btlInfo);
+          return true; // Stop running further subframes immediately!
+        }
       }
     }
   } else if (state.wasInBattleOverlay && !inBattleNow) {
@@ -1873,6 +1925,12 @@ function checkBattleOverlayEdge() {
       finishCoopLockstepBattle();
     } else if (state.coopBattleBackup) {
       restorePartyAfterCoopBattle();
+    }
+    if (state.partyRamOff !== null) {
+      readGameProgressionFromRam(dv);
+      if (state.activeLevelCap) {
+        enforceLevelCapOnParty(dv, state.partyRamOff, state.activeLevelCap, readFullPartyMon, writeFullPartyMon);
+      }
     }
   }
   return false;
@@ -2111,7 +2169,14 @@ function applyWelcome(welcome) {
 }
 
 function resetRoomUi() {
-  if (state.lockstep) abortCoopLockstepAndRestore(null);
+  document.getElementById('incomingInviteBox')?.classList.add('hidden');
+  document.getElementById('floatingInviteToast')?.classList.add('hidden');
+  encModalBackdrop.classList.add('hidden');
+  coopTeamBackdrop.classList.add('hidden');
+  if (state.lockstep || state.activeBattle || state.encounterPaused || state.coopBattleBackup) {
+    abortCoopLockstepAndRestore(null);
+  }
+  earlySnapshotQueue.clear();
   state.myPlayerId = null;
   state.roomState = null;
   state.peersMap.clear();
@@ -2218,6 +2283,19 @@ document.getElementById('btnEncSolo').addEventListener('click', () => {
   resumeIntoSoloBattle();
 });
 
+function currentRomFingerprint() {
+  return `${prefs.romMode || 'coop'}|${prefs.gameLang || 'vi'}|v250`;
+}
+
+function fnv1a32(u8) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < u8.length; i++) {
+    h ^= u8[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
 document.getElementById('btnEncCoop').addEventListener('click', () => {
   if (!state.pendingEncounter) return resumeIntoSoloBattle();
   triggerHaptic('medium');
@@ -2233,6 +2311,7 @@ document.getElementById('btnEncCoop').addEventListener('click', () => {
       trainerName: btl.trainerName || '',
       enemySummary: btl.enemySummary || '',
       difficulty: state.gameDifficulty,
+      romFingerprint: currentRomFingerprint(),
       zoneId: state.localOverworld?.zoneId || 0,
       placeName: state.localOverworld?.placeName || '',
       wildCount: btl.enemyParty?.length || 1,
@@ -2336,7 +2415,7 @@ function injectCoopTeamIntoLiveBattle(msg) {
   const dv = new DataView(heap.buffer, heap.byteOffset + state.mainMemPtr, 4 * 1024 * 1024);
   const savePartyOff = locateSavePartyOff(dv);
   const btl = state.pendingEncounter || scanLiveBtlSetup(heap, dv);
-  if (savePartyOff === null || !btl) return false;
+  if (savePartyOff === null || !btl || btl.isDemoOrFacility || btl.canCoop === false) return false;
 
   // 1. Snapshot original SaveBlock party (so teammate Pokémon are 100% stripped after battle!)
   const origCount = Math.min(6, Math.max(0, dv.getUint32(savePartyOff + 4, true)));
@@ -2862,7 +2941,7 @@ function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   if (missingPeerId) {
     if (ls.lastProgressMs > 0 && nowMs - ls.lastProgressMs > 1800) {
       const peerName = ls.playerNames.get(missingPeerId) || 'Đồng đội';
-      document.getElementById('coopBattleLiveText').textContent = `📶 Đang chờ tín hiệu từ ${peerName}...`;
+      document.getElementById('coopBattleLiveText').textContent = `📶 Chờ ${peerName}... (bấm × để thoát)`;
       ls.lastBannerKey = 'WAITING_PEER';
     }
     return;
@@ -2928,10 +3007,25 @@ function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
   if (gameSaveDirty && nowMs >= gameSaveWriteAt) flushGameSave();
 }
 
+const earlySnapshotQueue = new Map(); // battleId -> Array<{ type, msg }>
+
+function setDeterministicBattleCpu(enableDeterministic) {
+  if (!state.core?._emuSetOpt) return;
+  if (enableDeterministic) {
+    // Switch to deterministic Interpreter & flush any stale Overworld JIT blocks before _stateSave/_stateLoad!
+    state.core._emuSetOpt(1, 0);
+  } else {
+    state.core._emuSetOpt(1, prefs.cpuEngine === 'interp' ? 0 : 1);
+  }
+}
+
 async function startCoopLockstepAsInitiator(msg) {
+  // Flush/disable JIT BEFORE injecting & saving battle savestate so both devices run bit-identical ARM9 code!
+  setDeterministicBattleCpu(true);
   const ok = injectCoopTeamIntoLiveBattle(msg);
   state.pendingEncounter = null;
   if (!ok) {
+    setDeterministicBattleCpu(false);
     sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: msg.battleId }).catch(() => {});
     resumeIntoSoloBattle();
     return;
@@ -2945,33 +3039,55 @@ async function startCoopLockstepAsInitiator(msg) {
   resetAudioBuffer();
   document.getElementById('hudLocationTag')?.classList.add('hidden');
   coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
-  document.getElementById('coopBattleLiveText').textContent = '🔄 Đang đồng bộ sân 3D...';
+  document.getElementById('coopBattleLiveText').textContent = '🔄 Đang nén sân đấu 3D...';
 
-  // Capture exact battle-entry savestate (with merged Co-op team already injected!)
+  // Capture exact battle-entry savestate (with merged Co-op team + Radical Red scaling already injected!)
   const stLen = state.core._stateSave();
   const stPtr = state.core._stateGetPointer(0) >>> 0;
   const rawState = state.core.HEAPU8.slice(stPtr, stPtr + stLen);
+  const rawChecksum = fnv1a32(rawState);
 
   const { bytes: payload, compressed } = await compressStateBytes(rawState);
   const totalChunks = Math.ceil(payload.length / SNAPSHOT_CHUNK_BYTES);
 
+  // Store prepared snapshot and notify Coordinator that Initiator is ready;
+  // Wait for Coordinator's BATTLE_SNAPSHOT_START (confirming Receiver finished saving Overworld state!) before streaming!
+  ls.preparedSnapshot = { payload, rawBytes: rawState.length, rawChecksum, compressed, totalChunks, transmitted: false };
+  document.getElementById('coopBattleLiveText').textContent = '⏳ Chờ đồng đội chuẩn bị nhận sân...';
+  await sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false }).catch(() => {});
+
+  // Safety fallback (1.5s) in case an older Host doesn't emit BATTLE_SNAPSHOT_START
+  setTimeout(() => {
+    if (state.lockstep && state.lockstep.battleId === msg.battleId && state.lockstep.preparedSnapshot && !state.lockstep.preparedSnapshot.transmitted) {
+      transmitInitiatorBattleSnapshot(state.lockstep);
+    }
+  }, 1500);
+}
+
+async function transmitInitiatorBattleSnapshot(ls) {
+  const prep = ls?.preparedSnapshot;
+  if (!prep || prep.transmitted) return;
+  prep.transmitted = true;
+
+  const { payload, rawBytes, rawChecksum, compressed, totalChunks } = prep;
   await sendP2p({
     type: 'BATTLE_SNAPSHOT_BEGIN',
-    battleId: msg.battleId,
+    battleId: ls.battleId,
     totalBytes: payload.length,
-    rawBytes: rawState.length,
+    rawBytes,
+    rawChecksum,
     compressed,
     totalChunks
   });
 
   for (let seq = 0; seq < totalChunks; seq++) {
-    if (!state.lockstep || state.lockstep.battleId !== msg.battleId) return;
+    if (!state.lockstep || state.lockstep.battleId !== ls.battleId) return;
     const start = seq * SNAPSHOT_CHUNK_BYTES;
     const end = Math.min(payload.length, start + SNAPSHOT_CHUNK_BYTES);
     const b64 = bytesToBase64(payload.subarray(start, end));
     await sendP2p({
       type: 'BATTLE_SNAPSHOT_CHUNK',
-      battleId: msg.battleId,
+      battleId: ls.battleId,
       seq,
       b64
     });
@@ -2979,16 +3095,33 @@ async function startCoopLockstepAsInitiator(msg) {
     document.getElementById('coopBattleLiveText').textContent = `🔄 Đồng bộ trận 3D: ${pct}%...`;
   }
 
+  ls.preparedSnapshot = null;
   await sendP2p({
     type: 'BATTLE_SNAPSHOT_END',
-    battleId: msg.battleId,
-    totalChunks
+    battleId: ls.battleId,
+    totalChunks,
+    rawBytes,
+    rawChecksum
   });
   document.getElementById('coopBattleLiveText').textContent = '⏳ Chờ đồng đội nạp xong sân đấu 3D...';
-  await sendP2p({ type: 'BATTLE_LOCKSTEP_READY', battleId: msg.battleId });
+  await sendP2p({ type: 'BATTLE_LOCKSTEP_READY', battleId: ls.battleId });
 }
 
 function startCoopLockstepAsGuest(msg) {
+  // Always clear any stale pendingEncounter on the non-initiator device!
+  state.pendingEncounter = null;
+
+  // Verify ROM compatibility BEFORE loading another device's savestate (prevents mismatched-ROM white/lavender screen!)
+  const remoteFp = msg.encounter?.romFingerprint;
+  const localFp = currentRomFingerprint();
+  if (remoteFp && remoteFp !== localFp) {
+    sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: msg.battleId }).catch(() => {});
+    alert(`2 máy đang dùng cấu hình ROM khác nhau (${localFp} vs ${remoteFp})! Hãy chỉnh cùng Ngôn ngữ (Tiếng Việt/Anh) và cùng Chế độ ROM (Co-op) rồi thử lại.`);
+    return;
+  }
+
+  // Flush/disable JIT BEFORE saving Overworld state & receiving battle savestate!
+  setDeterministicBattleCpu(true);
   const ls = createLockstepContext(msg, false);
   state.lockstep = ls;
   state.encounterPaused = true;
@@ -2996,7 +3129,7 @@ function startCoopLockstepAsGuest(msg) {
   if (state.core?._setCheats) { const p = state.core._malloc(1); state.core.HEAPU8[p] = 0; state.core._setCheats(p); state.core._free(p); }
   resetAudioBuffer();
 
-  // 1. Snapshot Guest's OWN Overworld state + original SaveParty so Guest returns to their own world after battle!
+  // 1. Snapshot Receiver's OWN Overworld state + original SaveParty so Receiver returns to their own world after battle!
   const heap = syncCachedHeapViews();
   const dv = cachedRamDv;
   const savePartyOff = dv ? locateSavePartyOff(dv) : null;
@@ -3023,12 +3156,26 @@ function startCoopLockstepAsGuest(msg) {
   coopBattleLiveBar.classList.remove('hidden', 'my-turn', 'peer-turn');
   const initName = ls.playerNames.get(ls.initiatorId) || 'Chủ trận';
   document.getElementById('coopBattleLiveText').textContent = `🔄 Đang nhận sân từ ${initName}...`;
+
+  // Drain any early snapshot packets that arrived before BATTLE_LOAD_STAGE finished
+  const buffered = earlySnapshotQueue.get(msg.battleId);
+  if (buffered && buffered.length) {
+    earlySnapshotQueue.delete(msg.battleId);
+    for (const item of buffered) handleP2pMessage(item.type, item.msg);
+  }
+
+  // Signal Coordinator that Receiver is 100% ready for Initiator's battle snapshot!
+  sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false }).catch(() => {});
 }
 
-async function finalizeGuestBattleSnapshot(ls) {
+async function finalizeGuestBattleSnapshot(ls, endMsg = null) {
   try {
     document.getElementById('coopBattleLiveText').textContent = '🔄 Đang mở sân đấu 3D đồng bộ...';
     const meta = ls.recvMeta;
+    if (!meta || !ls.recvChunks) throw new Error('Thiếu header đồng bộ trận đấu');
+    if (ls.recvCount !== meta.totalChunks) {
+      throw new Error(`Thiếu gói dữ liệu trận đấu (${ls.recvCount}/${meta.totalChunks})`);
+    }
     const totalLen = ls.recvChunks.reduce((sum, ch) => sum + (ch ? ch.length : 0), 0);
     const merged = new Uint8Array(totalLen);
     let pos = 0;
@@ -3038,8 +3185,17 @@ async function finalizeGuestBattleSnapshot(ls) {
       pos += ch.length;
     }
     const rawState = await decompressStateBytes(merged, !!meta.compressed);
+    const expectBytes = endMsg?.rawBytes || meta.rawBytes;
+    const expectChk = endMsg?.rawChecksum ?? meta.rawChecksum;
+    if (expectBytes && rawState.length !== expectBytes) {
+      throw new Error(`Sai kích thước savestate (${rawState.length} vs ${expectBytes})`);
+    }
+    if (expectChk !== undefined && fnv1a32(rawState) !== (expectChk >>> 0)) {
+      throw new Error('Gói sân đấu bị lỗi mạng (sai checksum)');
+    }
 
-    // Load exact Initiator battle-entry savestate into Guest's DeSmuME WASM core!
+    // Ensure deterministic Interpreter mode BEFORE loading Initiator's Battle savestate (zero stale JIT blocks!)
+    setDeterministicBattleCpu(true);
     const ptr = state.core._stateGetPointer(rawState.length) >>> 0;
     state.core.HEAPU8.set(rawState, ptr);
     state.core._stateLoad();
@@ -3051,6 +3207,7 @@ async function finalizeGuestBattleSnapshot(ls) {
     document.getElementById('coopBattleLiveText').textContent = '✓ Đã vào sân 3D — chờ bắt đầu...';
     await sendP2p({ type: 'BATTLE_LOCKSTEP_READY', battleId: ls.battleId });
   } catch (err) {
+    sendP2p({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: ls.battleId }).catch(() => {});
     abortCoopLockstepAndRestore(`Lỗi đồng bộ sân 3D: ${err.message || err}`);
   }
 }
@@ -3130,6 +3287,7 @@ function finishCoopLockstepBattle() {
   }
   lastRafTime = 0;
   frameAccumMs = 0;
+  setDeterministicBattleCpu(false);
   applyActiveActionReplayCheats();
 }
 
@@ -3150,6 +3308,7 @@ function abortCoopLockstepAndRestore(reasonMsg) {
   } else if (state.coopBattleBackup && !state.wasInBattleOverlay) {
     restorePartyAfterCoopBattle();
   }
+  setDeterministicBattleCpu(false);
   resumeIntoSoloBattle();
   if (reasonMsg) alert(reasonMsg);
 }
@@ -3242,23 +3401,42 @@ function handleP2pMessage(type, msg) {
       msg.teamStatus.map(s => `${s.playerId}: ${s.ready ? `✓ Sẵn sàng (${s.count} con)` : 'Đang chọn...'}`).join(' · ');
   } else if (type === 'BATTLE_LOAD_STAGE') {
     coopTeamBackdrop.classList.add('hidden');
-    const isInitiator = !!state.pendingEncounter || msg.initiatorId === state.myPlayerId;
+    // Strictly bind initiator to msg.initiatorId === state.myPlayerId (NEVER stale state.pendingEncounter!)
+    const isInitiator = msg.initiatorId === state.myPlayerId;
     if (isInitiator) {
       startCoopLockstepAsInitiator(msg);
     } else {
       startCoopLockstepAsGuest(msg);
     }
-    sendP2p({ type: 'BATTLE_STAGE_LOADED', battleId: msg.battleId, failed: false }).catch(() => {});
+  } else if (type === 'BATTLE_SNAPSHOT_START') {
+    const ls = state.lockstep;
+    if (ls && ls.isInitiator && ls.battleId === msg.battleId) {
+      transmitInitiatorBattleSnapshot(ls);
+    }
   } else if (type === 'BATTLE_SNAPSHOT_BEGIN') {
     const ls = state.lockstep;
-    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId) return;
+    if (!ls || ls.battleId !== msg.battleId) {
+      if (msg.battleId) {
+        if (!earlySnapshotQueue.has(msg.battleId)) earlySnapshotQueue.set(msg.battleId, []);
+        earlySnapshotQueue.get(msg.battleId).push({ type, msg });
+      }
+      return;
+    }
+    if (ls.isInitiator) return;
     ls.recvMeta = msg;
     ls.recvChunks = new Array(msg.totalChunks || 0);
     ls.recvCount = 0;
     document.getElementById('coopBattleLiveText').textContent = '🔄 Đang nhận trận đấu 3D: 0%...';
   } else if (type === 'BATTLE_SNAPSHOT_CHUNK') {
     const ls = state.lockstep;
-    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId || !ls.recvChunks) return;
+    if (!ls || ls.battleId !== msg.battleId) {
+      if (msg.battleId) {
+        if (!earlySnapshotQueue.has(msg.battleId)) earlySnapshotQueue.set(msg.battleId, []);
+        earlySnapshotQueue.get(msg.battleId).push({ type, msg });
+      }
+      return;
+    }
+    if (ls.isInitiator || !ls.recvChunks) return;
     const seq = msg.seq | 0;
     if (seq >= 0 && seq < ls.recvChunks.length && !ls.recvChunks[seq]) {
       ls.recvChunks[seq] = base64ToBytes(msg.b64 || '');
@@ -3268,8 +3446,15 @@ function handleP2pMessage(type, msg) {
     }
   } else if (type === 'BATTLE_SNAPSHOT_END') {
     const ls = state.lockstep;
-    if (!ls || ls.isInitiator || ls.battleId !== msg.battleId || !ls.recvChunks) return;
-    finalizeGuestBattleSnapshot(ls);
+    if (!ls || ls.battleId !== msg.battleId) {
+      if (msg.battleId) {
+        if (!earlySnapshotQueue.has(msg.battleId)) earlySnapshotQueue.set(msg.battleId, []);
+        earlySnapshotQueue.get(msg.battleId).push({ type, msg });
+      }
+      return;
+    }
+    if (ls.isInitiator || !ls.recvChunks) return;
+    finalizeGuestBattleSnapshot(ls, msg);
   } else if (type === 'BATTLE_LOCKSTEP_GO') {
     const ls = state.lockstep;
     if (!ls || ls.battleId !== msg.battleId) return;
@@ -3298,13 +3483,23 @@ function handleP2pMessage(type, msg) {
   } else if (type === 'BATTLE_SAFE_ABORT') {
     abortCoopLockstepAndRestore(`Trận Co-op đã hủy an toàn (${msg.code}): ${msg.message}`);
   } else if (type === 'DISCONNECTED') {
-    const hadBattle = Boolean(state.lockstep || state.activeBattle);
+    const hadBattle = Boolean(state.lockstep || state.activeBattle || state.encounterPaused);
     resetRoomUi();
     if (hadBattle) {
       alert('Mất kết nối tới phòng Co-op — đã khôi phục lại thế giới của bạn an toàn!');
     }
   }
 }
+
+window.addEventListener('pagehide', () => {
+  const bId = state.lockstep?.battleId || state.activeBattle?.battleId;
+  if (bId && navigator.sendBeacon) {
+    try {
+      const blob = new Blob([JSON.stringify({ type: 'BATTLE_LOCKSTEP_ABORT', battleId: bId })], { type: 'application/json' });
+      navigator.sendBeacon('/api/room/send', blob);
+    } catch {}
+  }
+});
 
 function sendP2p(payload) {
   return fetch('/api/room/send', {
@@ -3321,15 +3516,21 @@ function renderPartyCheckboxes(maxSlots) {
     wrap.innerHTML = '<div class="muted">Chưa đọc được Pokémon từ RAM (hãy vào bản đồ game và có ít nhất 1 Pokémon trước).</div>';
     return;
   }
-  wrap.innerHTML = party.map((m, idx) => `
+  let autoChecked = 0;
+  wrap.innerHTML = party.map((m, idx) => {
+    const alive = m.hp > 0 && !m.isEgg;
+    const isChecked = alive && autoChecked < maxSlots;
+    if (isChecked) autoChecked++;
+    return `
     <label class="party-pick-row">
       <div style="display:flex;align-items:center;gap:8px;">
-        <input type="checkbox" class="mon-chk" data-idx="${idx}" ${idx < maxSlots && m.hp > 0 && !m.isEgg ? 'checked' : ''} ${m.hp <= 0 || m.isEgg ? 'disabled' : ''} />
+        <input type="checkbox" class="mon-chk" data-idx="${idx}" ${isChecked ? 'checked' : ''} ${!alive ? 'disabled' : ''} />
         <span><strong>${m.nickname || m.speciesName}</strong> <small style="color:#94a3b8;">Lv.${m.level}</small></span>
       </div>
       <span style="font-size:11.5px;color:${m.hp > 0 ? '#6ee7b7' : '#f87171'};">HP ${m.hp}/${m.maxHp}</span>
     </label>
-  `).join('');
+  `;
+  }).join('');
   wrap.onchange = () => {
     const chks = [...wrap.querySelectorAll('.mon-chk:checked')];
     if (chks.length > maxSlots) {

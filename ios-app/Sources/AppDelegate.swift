@@ -33,6 +33,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         mainVC?.importExternalFile(url: url)
         return true
     }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        mainVC?.handleAppWillTerminate()
+    }
 }
 
 final class NativeBridge: NSObject, WKScriptMessageHandler {
@@ -286,5 +290,9 @@ final class CoopViewController: UIViewController, UIDocumentPickerDelegate, WKNa
         try? AVAudioSession.sharedInstance().setActive(true)
         _ = localServer.coordinator.clientSend(["type": "APP_STATE", "inBackground": false])
         webView.evaluateJavaScript("window.__onAppLifecycle && window.__onAppLifecycle('foreground');", completionHandler: nil)
+    }
+
+    func handleAppWillTerminate() {
+        localServer.coordinator.leaveAll()
     }
 }

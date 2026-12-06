@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { openRom, parseNarc } from '../../tools/narc.mjs';
+import { applyDoubleTacticsOverhaul } from '../../tools/double-tactics-overhaul.mjs';
 
 function ndsHeaderCrc16(hdrBuf) {
   let crc = 0xFFFF;
@@ -136,66 +137,11 @@ export function applyDynamicBoundlessCoopPatchToFile(srcRomPath, destRomPath) {
 
   const fatOff = rom.hdr.readUInt32LE(0x48);
   const usedRomSize = rom.hdr.readUInt32LE(0x80);
+
+  // Apply complete v2.5.0 Radical Red / Quetzal Double Tactics Overhaul strictly IN-PLACE!
+  const overhaulStats = applyDoubleTacticsOverhaul(rom, trdata, trpoke, protectedIds, 76800);
+  const upgradedCount = overhaulStats.handcraftedCount + overhaulStats.upgradedBossDouble + overhaulStats.upgradedRouteDouble;
   rom.close();
-
-  // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge) -> 6 Normal Pokemon (TRUE Boundless internal species IDs)
-  for (const [cid, heldAce] of [[156, 0], [764, 155]]) {
-    if (cid >= trdata.length) continue;
-    trdata[cid][0] = 3;
-    trdata[cid][2] = 1;
-    trdata[cid][3] = 6;
-    trdata[cid].writeUInt32LE((trdata[cid].readUInt32LE(12) | 0x87) >>> 0, 12);
-    trpoke[cid] = Buffer.concat([
-      packFormat3Mon({ iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43] }),  // Patrat
-      packFormat3Mon({ iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111] }),  // Buneary
-      packFormat3Mon({ iv: 60, level: 12, species: 771, moves: [33, 45, 102, 526] }), // Wooloo (Boundless #771)
-      packFormat3Mon({ iv: 65, level: 13, species: 190, moves: [252, 526, 10, 28] }), // Aipom
-      packFormat3Mon({ iv: 65, level: 13, species: 807, moves: [33, 43, 526, 183] }), // Stufful (Boundless #807)
-      packFormat3Mon({ iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270] }) // Lillipup
-    ]);
-  }
-
-  // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge) -> 6 Poison Pokemon (TRUE Boundless internal species IDs)
-  for (const [rid, aceBerry] of [[157, 155], [765, 158]]) {
-    if (rid >= trdata.length) continue;
-    trdata[rid][0] = 3;
-    trdata[rid][2] = 1;
-    trdata[rid][3] = 6;
-    trdata[rid].writeUInt32LE((trdata[rid].readUInt32LE(12) | 0x87) >>> 0, 12);
-    trpoke[rid] = Buffer.concat([
-      packFormat3Mon({ iv: 100, level: 18, species: 851, moves: [474, 88, 390, 446] }), // Glimmet (Boundless #851)
-      packFormat3Mon({ iv: 100, level: 18, species: 109, moves: [499, 139, 261, 114] }), // Koffing
-      packFormat3Mon({ iv: 100, level: 18, species: 829, moves: [609, 51, 313, 270] }), // Toxel (Boundless #829)
-      packFormat3Mon({ iv: 100, level: 19, species: 215, form: 1, moves: [252, 398, 249, 98] }), // Hisuian Sneasel
-      packFormat3Mon({ iv: 100, level: 19, species: 819, moves: [52, 474, 92, 269] }), // Salandit (Boundless #819)
-      packFormat3Mon({ iv: 110, level: 20, species: 544, item: aceBerry, moves: [474, 228, 334, 537] }) // Whirlipede
-    ]);
-  }
-
-  // 3. Upgrade all progression Trainers (numMon >= 2, maxLevel >= 11, Single -> Double + AI 0x87)
-  let upgradedCount = 0;
-  for (let tid = 1; tid < trdata.length; tid++) {
-    if (protectedIds.has(tid)) continue;
-    const td = trdata[tid];
-    const tp = trpoke[tid];
-    if (!td || !tp || td.length < 16) continue;
-    const fmt = td[0];
-    const curBattleType = td[2];
-    const numMon = td[3];
-    if (numMon < 2 || curBattleType !== 0) continue;
-
-    const stride = fmt === 0 ? 8 : (fmt === 1 ? 16 : (fmt === 2 ? 10 : 18));
-    let maxLv = 0;
-    for (let p = 0; p < numMon && (p + 1) * stride <= tp.length; p++) {
-      const lv = tp.readUInt16LE(p * stride + 2);
-      if (lv > maxLv) maxLv = lv;
-    }
-    if (maxLv >= 11) {
-      td[2] = 1;
-      td.writeUInt32LE((td.readUInt32LE(12) | 0x87) >>> 0, 12);
-      upgradedCount++;
-    }
-  }
 
   const newTrdataNarc = buildNarc(trdata, origTrdataNarc);
   const newTrpokeNarc = buildNarc(trpoke, origTrpokeNarc);

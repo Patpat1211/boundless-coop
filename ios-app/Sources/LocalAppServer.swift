@@ -344,15 +344,17 @@ final class LocalAppServer {
     }
 
     func broadcastSse(event: String, data: [String: Any]) {
+        // Suppress noisy LAN discovery beacons during active Co-op battle snapshot/lockstep traffic
+        if event == "lan_rooms" && coordinator.inActiveBattle { return }
         guard let json = try? JSONSerialization.data(withJSONObject: data),
               let str = String(data: json, encoding: .utf8) else { return }
         let msg = Data("event: \(event)\ndata: \(str)\n\n".utf8)
         sseLock.lock()
         let targets = Array(sseFds)
-        sseLock.unlock()
         for fd in targets {
             sendAll(fd: fd, msg)
         }
+        sseLock.unlock()
     }
 
     // MARK: - Minimal HTTP Parser & Writers
@@ -470,7 +472,7 @@ final class LocalAppServer {
         }
 
         let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v240"
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v250"
 
         // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
         if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {

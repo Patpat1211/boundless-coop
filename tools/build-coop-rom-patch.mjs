@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { openRom, parseNarc, decodeGen5TextBank } from './narc.mjs';
+import { applyDoubleTacticsOverhaul } from './double-tactics-overhaul.mjs';
 import { createLinearBpsPatch, applyBpsPatch, sha256Hex, crc32 } from '../src/rom/bps-patcher.mjs';
 
 const EXPECTED_SHA256 = 'dccaf33cf2cc2585b2a0d097adc0a919725f3e3d8682f2622fe48d2c2b7ab711';
@@ -131,64 +132,10 @@ export function buildCoopRomAndPatch(
     }
   }
 
-  let upgradedGymLeaders = 0;
-  let upgradedDoubleTrainers = 0;
-
-  // 1. Upgrade Cheren (#156 Normal/Easy, #764 Challenge) from 4 -> 6 Normal-type Pokemon for 6v6 Double/Triple Gym rules!
-  // Species: 427=Buneary (Normal), 831=Wooloo (Normal), 504=Patrat (Normal), 190=Aipom (Normal), 759=Stufful (Normal/Fighting), 506=Lillipup (Normal)
-  // Moves: 270=Helping Hand, 526=Work Up, 98=Quick Attack, 33=Tackle, 44=Bite
-  for (const [cid, heldAce] of [[156, 0], [764, 155 /* Oran Berry */]]) {
-    trdata[cid][0] = 3; // format 3 (items + moves)
-    trdata[cid][2] = 1; // Double Battle!
-    trdata[cid][3] = 6; // 6 Pokemon!
-    trdata[cid].writeUInt32LE(trdata[cid].readUInt32LE(12) | 0x87, 12); // Basic + Eval + Expert + Double Synergy AI
-    trpoke[cid] = Buffer.concat([
-      packFormat3Mon({ iv: 60, level: 12, species: 504, moves: [270, 44, 33, 43] }),      // Patrat [Normal]
-      packFormat3Mon({ iv: 60, level: 12, species: 427, moves: [98, 270, 1, 111] }),      // Buneary [Normal]
-      packFormat3Mon({ iv: 60, level: 12, species: 771, moves: [33, 45, 102, 526] }),     // Wooloo (Boundless #771)
-      packFormat3Mon({ iv: 65, level: 13, species: 190, moves: [252 /* Fake Out */, 526, 10, 28] }), // Aipom [Normal]
-      packFormat3Mon({ iv: 65, level: 13, species: 807, moves: [33, 43, 526, 183] }),     // Stufful (Boundless #807)
-      packFormat3Mon({ iv: 75, level: 14, species: 506, item: heldAce, moves: [526, 44, 33, 270] })  // Lillipup [Normal]
-    ]);
-    upgradedGymLeaders++;
-  }
-
-  // 2. Upgrade Roxie (#157 Normal/Easy, #765 Challenge) from 5 -> 6 strict Poison-type Pokemon!
-  // Fix Sneasel (#215) to Hisuian Sneasel (form=1, Fighting/Poison) + add Koffing (#109, Poison) so all 6 carry Poison!
-  for (const [rid, aceBerry] of [[157, 155 /* Oran */], [765, 158 /* Sitrus */]]) {
-    trdata[rid][0] = 3;
-    trdata[rid][2] = 1; // Double Battle!
-    trdata[rid][3] = 6; // 6 Pokemon!
-    trdata[rid].writeUInt32LE(trdata[rid].readUInt32LE(12) | 0x87, 12);
-    trpoke[rid] = Buffer.concat([
-      packFormat3Mon({ iv: 100, level: 18, species: 851 /* Glimmet (Boundless #851) */, moves: [474 /* Venoshock */, 88, 390 /* Toxic Spikes */, 446] }),
-      packFormat3Mon({ iv: 100, level: 18, species: 109 /* Koffing */, moves: [499 /* Clear Smog */, 139, 261, 114] }),
-      packFormat3Mon({ iv: 100, level: 18, species: 829 /* Toxel (Boundless #829) */, moves: [609 /* Nuzzle */, 51, 313, 270] }),
-      packFormat3Mon({ iv: 100, level: 19, species: 215 /* Hisuian Sneasel */, form: 1, moves: [252 /* Fake Out */, 398, 249, 98] }),
-      packFormat3Mon({ iv: 100, level: 19, species: 819 /* Salandit (Boundless #819) */, moves: [52, 474, 92 /* Toxic */, 269 /* Taunt */] }),
-      packFormat3Mon({ iv: 110, level: 20, species: 544 /* Whirlipede */, item: aceBerry, moves: [474, 228, 334, 537] })
-    ]);
-    upgradedGymLeaders++;
-  }
-
-  // 3. Switch all other 6-Pokemon Gym Leaders & Elite Four & Champions & eligible progression Trainers (numPokemon >= 2, maxLevel >= 11)
-  // to Double Battle (battleType = 1) with Double Synergy AI (aiFlags |= 0x87), while protecting scripted multi-battles & Lv5 Rival tutorial!
-  for (let tid = 1; tid < trdata.length; tid++) {
-    if (protectedPartnerIds.has(tid)) continue;
-    const tInfo = allTrainers[tid];
-    if (!tInfo) continue;
-    const td = trdata[tid];
-    const numMon = td[3];
-    const curBattleType = td[2];
-    const maxLv = Math.max(0, ...tInfo.party.map(p => p.level));
-
-    // Keep tutorial fights (maxLv < 11 or < 2 Pokemon) and Triple/Rotation specialist trainers untouched
-    if (numMon >= 2 && maxLv >= 11 && curBattleType === 0) {
-      td[2] = 1; // Double Battle!
-      td.writeUInt32LE((td.readUInt32LE(12) | 0x87) >>> 0, 12);
-      upgradedDoubleTrainers++;
-    }
-  }
+  // Apply complete v2.5.0 Radical Red / Quetzal Double Tactics Overhaul strictly IN-PLACE!
+  const overhaulStats = applyDoubleTacticsOverhaul(rom, trdata, trpoke, protectedPartnerIds, 76800);
+  const upgradedGymLeaders = overhaulStats.handcraftedCount;
+  const upgradedDoubleTrainers = overhaulStats.upgradedBossDouble + overhaulStats.upgradedRouteDouble;
 
   rom.close();
 
@@ -260,12 +207,14 @@ export function buildCoopRomAndPatch(
   fs.writeFileSync(outPatchedRomCopyPath, dstBuf);
 
   const metadata = JSON.stringify({
-    name: 'Boundless Black 2 v1.0.8 Co-op & Full Double Patch',
-    version: '1.0.0',
+    name: 'Boundless Black 2 v1.0.8 Co-op Double Tactics Overhaul',
+    version: '2.5.0',
     sourceSha256: srcSha,
     targetSha256: sha256Hex(dstBuf),
-    upgradedGymLeaders,
-    upgradedDoubleTrainers
+    didRelocate,
+    newTrdataBytes: newTrdataNarc.length,
+    newTrpokeBytes: newTrpokeNarc.length,
+    overhaulStats
   });
   const patchBuf = createLinearBpsPatch(srcBuf, dstBuf, metadata);
   fs.writeFileSync(outPatchPath, patchBuf);
@@ -283,8 +232,10 @@ export function buildCoopRomAndPatch(
     patchedRomCopyPath: outPatchedRomCopyPath,
     sourceSha256: srcSha,
     targetSha256: verifiedSha,
-    upgradedGymLeaders,
-    upgradedDoubleTrainers
+    didRelocate,
+    newTrdataBytes: newTrdataNarc.length,
+    newTrpokeBytes: newTrpokeNarc.length,
+    overhaulStats
   };
 }
 
