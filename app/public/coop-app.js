@@ -6,7 +6,8 @@ import {
   loadSpeciesStatsTable,
   getActiveLevelCap,
   enforceLevelCapOnParty,
-  applyRadicalRedEnemyScaling
+  applyRadicalRedEnemyScaling,
+  awardBattleExpToPartyMon
 } from './radical-tactics.js';
 
 loadSpeciesStatsTable('/species-stats.json');
@@ -104,6 +105,7 @@ function triggerHaptic(style = 'light') {
 const state = {
   core: null,
   romLoaded: false,
+  romVersion: 'unknown',
   loadingBusy: false,
   fbPtr: 0,
   audioPtr: 0,
@@ -130,6 +132,7 @@ const state = {
   pendingEncounter: null,
   coopBattleBackup: null,
   lockstep: null,
+  lastGuestBattleRestore: null,
   autoCoopPrompt: true,
   prevWorldX: null,
   prevWorldZ: null,
@@ -1102,7 +1105,7 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
     if (!metaRes.ok) {
       state.loadingBusy = false;
       if (isNativeIOS) {
-        setBootProgressText('Hãy chọn file Boundless Black 2 v1.0.8.nds từ máy bạn (chỉ cần chọn 1 lần đầu)!');
+        setBootProgressText('Hãy chọn file Boundless Black 2 v1.0.8.nds hoặc v1.0.9.nds từ máy bạn (chỉ cần chọn 1 lần đầu)!');
         window.webkit.messageHandlers.nativePicker.postMessage('rom');
       } else {
         setBootProgressText('Chưa thấy ROM cục bộ — hãy bấm "Chọn file .nds"!');
@@ -1110,6 +1113,7 @@ async function bootPreparedServerRom({ importedSave = false } = {}) {
       return;
     }
     const meta = await metaRes.json();
+    state.romVersion = meta.romVersion || 'unknown';
     const bootSize = meta.bootSize;
 
     setBootProgressText('Đang khởi động máy Nintendo DS...');
@@ -1166,6 +1170,8 @@ async function handleBrowserPickedRom(file) {
       const ab = await file.slice(pos, Math.min(pos + CHUNK, file.size)).arrayBuffer();
       core.HEAPU8.set(new Uint8Array(ab), romPtr + pos);
     }
+    const hdrCrc = core.HEAPU8[romPtr + 0x15E] | (core.HEAPU8[romPtr + 0x15F] << 8);
+    state.romVersion = hdrCrc === 0x6A5B ? 'v108' : (hdrCrc === 0x5AB2 ? 'v109' : `crc${hdrCrc.toString(16)}`);
     const patched = await applyBundledBpsInPlaceIfCleanRom(core, romPtr, file.size);
     await bootCoreWithGameSave(core, file.size);
 
@@ -1945,6 +1951,16 @@ let syncInFlight = false;
 let lastSentKey = '';
 let peerArrayCache = [];
 let peerCacheDirty = true;
+let hadRenderedPeers = false;
+
+function clearSpriteOverlay() {
+  try {
+    const ctx = spriteOverlayCanvas.getContext('2d');
+    ctx.clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
+  } catch {}
+  hadRenderedPeers = false;
+  peerArrayCache = [];
+}
 
 function tickFrame(nowMs) {
   requestAnimationFrame(tickFrame);
@@ -1959,9 +1975,14 @@ function tickFrame(nowMs) {
   frameAccumMs = Math.min(2 * DS_FRAME_MS, frameAccumMs + elapsed);
 
   if (frameAccumMs < DS_FRAME_MS - 0.5) {
-    if (state.peersMap.size > 0) {
-      if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
-      renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
+    if (!state.lockstep) {
+      if (state.peersMap.size > 0) {
+        if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
+        renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
+        hadRenderedPeers = true;
+      } else if (hadRenderedPeers) {
+        clearSpriteOverlay();
+      }
     }
     return;
   }
@@ -1981,9 +2002,13 @@ function tickFrame(nowMs) {
   const tx = state.touchX;
   const ty = state.touchY;
 
-  // True 2-Device / 3-Device Synchronized 3D Lockstep Battle Path!
+  // True 2P Native Multi-Battle (2 real 3D Trainers + private menus) OR 3P Triple Lockstep!
   if (state.lockstep && state.lockstep.running) {
-    tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs);
+    if (state.lockstep.nativeMulti) {
+      tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs);
+    } else {
+      tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs);
+    }
     return;
   }
 
@@ -2029,6 +2054,9 @@ function tickFrame(nowMs) {
   if (state.peersMap.size > 0) {
     if (peerCacheDirty) { peerArrayCache = [...state.peersMap.values()]; peerCacheDirty = false; }
     renderRemotePlayersOverlay(spriteOverlayCanvas, state.localOverworld, peerArrayCache);
+    hadRenderedPeers = true;
+  } else if (hadRenderedPeers) {
+    clearSpriteOverlay();
   }
 
   // Non-blocking delta-compressed Co-op Overworld broadcast (never stalls FPS!)
@@ -2181,6 +2209,7 @@ function resetRoomUi() {
   state.roomState = null;
   state.peersMap.clear();
   peerCacheDirty = true;
+  clearSpriteOverlay();
   state.activeBattle = null;
   state.inCoopLockstep = false;
   document.getElementById('notConnectedBox').classList.remove('hidden');
@@ -2216,6 +2245,7 @@ function updateRoomRoster(room) {
     if (!activeIds.has(id)) state.peersMap.delete(id);
   }
   peerCacheDirty = true;
+  if (state.peersMap.size === 0) clearSpriteOverlay();
 }
 
 // ================= REAL IN-GAME ENCOUNTER INTERCEPTION & LIVE 3D DS BATTLE RAM CO-OP =================
@@ -2284,7 +2314,7 @@ document.getElementById('btnEncSolo').addEventListener('click', () => {
 });
 
 function currentRomFingerprint() {
-  return `${prefs.romMode || 'coop'}|${prefs.gameLang || 'vi'}|v250`;
+  return `${prefs.romMode || 'coop'}|${prefs.gameLang || 'vi'}|${state.romVersion || 'v'}|v260`;
 }
 
 function fnv1a32(u8) {
@@ -2409,6 +2439,18 @@ function buildDeterministicMergedRoster(msg) {
   return { rosterEntries, merged, pidToOwner, pidToName, saltedToOrigPid, playerMonPids, playerMergedSlots };
 }
 
+function buildPlayerInfoBytes(baseInfo40, playerName, gender) {
+  const out = new Uint8Array(40);
+  if (baseInfo40 && baseInfo40.length >= 40) out.set(baseInfo40.subarray(0, 40));
+  const dv = new DataView(out.buffer);
+  const cleanName = String(playerName || 'Trainer').replace(/[^\x20-\x7E]/g, '').slice(0, 7) || 'Ally';
+  for (let i = 0; i < 8; i++) {
+    dv.setUint16(i * 2, i < cleanName.length ? cleanName.charCodeAt(i) : 0xFFFF, true);
+  }
+  out[0x1D] = gender === 1 ? 1 : 0; // Verified BW2 PlayerInfo gender offset (0=Nate, 1=Rosa)
+  return out;
+}
+
 function injectCoopTeamIntoLiveBattle(msg) {
   if (!state.core || !state.romLoaded) return false;
   const heap = state.core.HEAPU8;
@@ -2417,22 +2459,26 @@ function injectCoopTeamIntoLiveBattle(msg) {
   const btl = state.pendingEncounter || scanLiveBtlSetup(heap, dv);
   if (savePartyOff === null || !btl || btl.isDemoOrFacility || btl.canCoop === false) return false;
 
-  // 1. Snapshot original SaveBlock party (so teammate Pokémon are 100% stripped after battle!)
+  // 1. Snapshot original SaveBlock party (so teammate Pokémon are 100% stripped after battle & EXP delta is tracked!)
   const origCount = Math.min(6, Math.max(0, dv.getUint32(savePartyOff + 4, true)));
   const origRawSlots = [];
   const ownPids = new Set();
+  const preBattleExpByPid = new Map();
   for (let i = 0; i < origCount; i++) {
     const off = savePartyOff + 8 + i * 220;
     const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
     const pid = dv.getUint32(off, true) >>> 0;
     origRawSlots.push({ pid, raw });
     ownPids.add(pid);
+    const parsed = readFullPartyMon(dv, off);
+    if (parsed) preBattleExpByPid.set(pid, parsed.uView.getUint32(8, true));
   }
 
-  // 2. Interleave participant chosen teams deterministically (with PID-collision protection!)
+  // 2. Build deterministic Co-op roster (with PID-collision protection!)
   const built = buildDeterministicMergedRoster(msg);
   if (built.merged.length < 2) return false;
 
+  const isNativeMulti2P = (msg.mode !== 'TRIPLE_3P' && built.rosterEntries.length === 2);
   const teammatePids = new Set();
   const leadNames = [];
   for (const m of built.merged) {
@@ -2442,39 +2488,101 @@ function injectCoopTeamIntoLiveBattle(msg) {
     }
   }
 
-  // 3. Write merged Co-op team directly into BtlSetup->party[0] AND SaveBlock PokeParty!
-  for (let i = 0; i < built.merged.length; i++) {
-    heap.set(built.merged[i].raw220, state.mainMemPtr + btl.party0Off + 8 + i * 220);
-    heap.set(built.merged[i].raw220, state.mainMemPtr + savePartyOff + 8 + i * 220);
-  }
-  dv.setUint32(btl.party0Off + 4, built.merged.length, true);
-  dv.setUint32(savePartyOff + 4, built.merged.length, true);
+  if (isNativeMulti2P) {
+    // 3A. TRUE NATIVE BW2 2-TRAINER MULTI-BATTLE (multiMode = 5: Client 0 + Client 2 vs Client 1!)
+    // Both real in-game 3D Trainers (Nate / Rosa) stand side-by-side and throw 1 Poké Ball each,
+    // with 100% separate private move/bag/party menus on each device!
+    const p1Entry = built.rosterEntries[0];
+    const p2Entry = built.rosterEntries[1];
+    const p1Mons = built.merged.filter(m => m.playerId === p1Entry.playerId).slice(0, 3);
+    const p2Mons = built.merged.filter(m => m.playerId === p2Entry.playerId).slice(0, 3);
+    if (!p1Mons.length || !p2Mons.length) return false;
 
-  // 4. Upgrade Battle Style to Double (2P) or Triple (3P) and ensure enemy side has enough slots!
-  const targetStyle = msg.mode === 'TRIPLE_3P' ? 2 : 1; // 1 = Double, 2 = Triple
-  const neededFoes = targetStyle === 2 ? 3 : 2;
-  const curFoeCount = dv.getUint32(btl.party1Off + 4, true);
-  if (curFoeCount >= 1 && curFoeCount < neededFoes) {
-    const baseFoe = heap.slice(state.mainMemPtr + btl.party1Off + 8, state.mainMemPtr + btl.party1Off + 8 + 220);
-    for (let f = curFoeCount; f < neededFoes; f++) {
-      const extraFoe = buildPatchedDuplicateEnemy(baseFoe, (0x13572468 * (f + 1)) >>> 0);
-      heap.set(extraFoe, state.mainMemPtr + btl.party1Off + 8 + f * 220);
+    for (let i = 0; i < p1Mons.length; i++) {
+      heap.set(p1Mons[i].raw220, state.mainMemPtr + btl.party0Off + 8 + i * 220);
+      heap.set(p1Mons[i].raw220, state.mainMemPtr + savePartyOff + 8 + i * 220);
     }
-    dv.setUint32(btl.party1Off + 4, neededFoes, true);
+    dv.setUint32(btl.party0Off + 4, p1Mons.length, true);
+    dv.setUint32(savePartyOff + 4, p1Mons.length, true);
+
+    // Scratch area @ 0x02300000: party[2] (0x000..0x53F), playerInfo[0] (0x540), playerInfo[2] (0x580), dummyTrainer (0x600)
+    const freeOff = 0x300000;
+    dv.setUint32(freeOff + 0, 6, true);
+    dv.setUint32(freeOff + 4, p2Mons.length, true);
+    for (let i = 0; i < p2Mons.length; i++) {
+      heap.set(p2Mons[i].raw220, state.mainMemPtr + freeOff + 8 + i * 220);
+    }
+
+    const pInfo0Ptr = dv.getUint32(btl.btlSetupOff + 0x34, true);
+    const pInfo0Off = (pInfo0Ptr >= 0x02200000 && pInfo0Ptr < 0x023F0000) ? (pInfo0Ptr - 0x02000000) : 0x253AB8;
+    const origInfo0 = heap.slice(state.mainMemPtr + pInfo0Off, state.mainMemPtr + pInfo0Off + 40);
+    const p1Gender = p1Entry.playerId === state.myPlayerId ? (state.localOverworld?.gender === 1 ? 1 : 0) : p1Entry.gender;
+    const p2Gender = p2Entry.playerId === state.myPlayerId ? (state.localOverworld?.gender === 1 ? 1 : 0) : p2Entry.gender;
+    const info0Bytes = new Uint8Array(origInfo0);
+    info0Bytes[0x1D] = p1Gender;
+    const info2Bytes = buildPlayerInfoBytes(origInfo0, p2Entry.name, p2Gender);
+
+    heap.set(info0Bytes, state.mainMemPtr + freeOff + 0x540);
+    heap.set(info2Bytes, state.mainMemPtr + freeOff + 0x580);
+    heap.fill(0, state.mainMemPtr + freeOff + 0x600, state.mainMemPtr + freeOff + 0x640);
+
+    // Ensure enemy side (Client 1) has at least 2 Pokémon for Double Multi-Battle
+    const curFoeCount = dv.getUint32(btl.party1Off + 4, true);
+    if (curFoeCount === 1) {
+      const baseFoe = heap.slice(state.mainMemPtr + btl.party1Off + 8, state.mainMemPtr + btl.party1Off + 228);
+      heap.set(buildPatchedDuplicateEnemy(baseFoe, 0x13572468), state.mainMemPtr + btl.party1Off + 228);
+      dv.setUint32(btl.party1Off + 4, 2, true);
+    }
+
+    dv.setUint32(btl.btlSetupOff + 0x04, 1, true);                      // BTL_STYLE_DOUBLE
+    dv.setUint8(btl.btlSetupOff + 0x21, 0);                             // playerClientId = 0 (symmetric OV167 view!)
+    dv.setUint8(btl.btlSetupOff + 0x22, 5);                             // BATTLE_MULTI_MODE_WILD_MULTI (Client 0 + 2 vs 1)
+    dv.setUint32(btl.btlSetupOff + 0x2C, 0x02000000 + freeOff, true);   // party[2]
+    dv.setUint32(btl.btlSetupOff + 0x34, 0x02000000 + freeOff + 0x540, true); // playerInfo[0]
+    dv.setUint32(btl.btlSetupOff + 0x3C, 0x02000000 + freeOff + 0x580, true); // playerInfo[2]
+    dv.setUint32(btl.btlSetupOff + 0x48, 0x02000000 + freeOff + 0x600, true); // trainers[0] (trainerId=0 -> playerInfo[0])
+    dv.setUint32(btl.btlSetupOff + 0x50, 0x02000000 + freeOff + 0x600, true); // trainers[2] (trainerId=0 -> playerInfo[2])
+    if (dv.getUint32(btl.btlSetupOff + 0x4C, true) === 0) {
+      // Wild battle safety: provide non-null dummy trainer[1] + playerInfo[1]
+      dv.setUint32(btl.btlSetupOff + 0x4C, 0x02000000 + freeOff + 0x600, true);
+      dv.setUint32(btl.btlSetupOff + 0x38, 0x02000000 + freeOff + 0x540, true);
+    }
+  } else {
+    // 3B. 3-Player Triple Battle Lockstep path
+    for (let i = 0; i < built.merged.length; i++) {
+      heap.set(built.merged[i].raw220, state.mainMemPtr + btl.party0Off + 8 + i * 220);
+      heap.set(built.merged[i].raw220, state.mainMemPtr + savePartyOff + 8 + i * 220);
+    }
+    dv.setUint32(btl.party0Off + 4, built.merged.length, true);
+    dv.setUint32(savePartyOff + 4, built.merged.length, true);
+
+    const targetStyle = msg.mode === 'TRIPLE_3P' ? 2 : 1;
+    const neededFoes = targetStyle === 2 ? 3 : 2;
+    const curFoeCount = dv.getUint32(btl.party1Off + 4, true);
+    if (curFoeCount >= 1 && curFoeCount < neededFoes) {
+      const baseFoe = heap.slice(state.mainMemPtr + btl.party1Off + 8, state.mainMemPtr + btl.party1Off + 8 + 220);
+      for (let f = curFoeCount; f < neededFoes; f++) {
+        const extraFoe = buildPatchedDuplicateEnemy(baseFoe, (0x13572468 * (f + 1)) >>> 0);
+        heap.set(extraFoe, state.mainMemPtr + btl.party1Off + 8 + f * 220);
+      }
+      dv.setUint32(btl.party1Off + 4, neededFoes, true);
+    }
+    dv.setUint32(btl.btlSetupOff + 0x04, targetStyle, true);
   }
-  dv.setUint32(btl.btlSetupOff + 0x04, targetStyle, true);
 
   state.coopBattleBackup = {
     battleId: msg.battleId,
+    nativeMulti: isNativeMulti2P,
     savePartyOff,
     origRawSlots,
     ownPids,
+    preBattleExpByPid,
     teammatePids,
     saltedToOrigPid: built.saltedToOrigPid
   };
 
   document.getElementById('coopBattleLiveText').textContent =
-    `🤝 Co-op ${targetStyle === 2 ? '3P Triple' : '2P Double'} · ${leadNames.join(' + ')}`;
+    `🤝 Co-op ${isNativeMulti2P ? '2P Multi' : '3P Triple'} · ${leadNames.join(' + ')}`;
   coopBattleLiveBar.classList.remove('hidden');
   return true;
 }
@@ -2503,6 +2611,7 @@ function restorePartyAfterCoopBattle() {
   const postCount = Math.min(6, Math.max(0, dv.getUint32(bk.savePartyOff + 4, true)));
   const updatedByPid = new Map();
   const newlyCaught = [];
+  let maxExpGained = 0;
 
   for (let i = 0; i < postCount; i++) {
     const off = bk.savePartyOff + 8 + i * 220;
@@ -2512,6 +2621,13 @@ function restorePartyAfterCoopBattle() {
     const restoredMon = unsaltRawMonIfNeeded(raw, effPid, bk.saltedToOrigPid);
     if (bk.ownPids.has(restoredMon.pid)) {
       updatedByPid.set(restoredMon.pid, restoredMon.raw); // Preserve real post-battle HP/PP/EXP/Level/Status!
+      if (bk.preBattleExpByPid && bk.preBattleExpByPid.has(restoredMon.pid)) {
+        const parsedPost = readFullPartyMon(dv, off);
+        if (parsedPost) {
+          const delta = parsedPost.uView.getUint32(8, true) - bk.preBattleExpByPid.get(restoredMon.pid);
+          if (delta > maxExpGained) maxExpGained = delta;
+        }
+      }
     } else if (restoredMon.pid !== 0) {
       newlyCaught.push(restoredMon.raw); // Keep any Wild Pokémon you caught!
     }
@@ -2539,16 +2655,26 @@ function restorePartyAfterCoopBattle() {
   pollBw2Ram(true);
   noteGameSaveChanges(performance.now());
   if (finishedBattleId) {
-    sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: finishedBattleId, outcome: 'WIN' }).catch(() => {});
+    sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: finishedBattleId, outcome: 'WIN', expGained: maxExpGained }).catch(() => {});
   }
 }
 
-// ================= TRUE 2-DEVICE / 3-DEVICE SYNCHRONIZED 3D LOCKSTEP CO-OP BATTLE =================
-const LOCKSTEP_SLICE_FRAMES = 4;   // 4 DS frames per slice (~67ms, 15 tiny packets/sec)
-const LOCKSTEP_LEAD_SLICES = 2;    // 2-slice (8 frame = 133ms) jitter buffer for 60 FPS Wi-Fi/VPN smoothness
+// ================= TRUE 2-TRAINER NATIVE MULTI-BATTLE (v2.6.0) + 3P TRIPLE LOCKSTEP =================
+const LOCKSTEP_SLICE_FRAMES = 4;   // 4 DS frames per slice (3P Triple fallback)
+const LOCKSTEP_LEAD_SLICES = 2;
 const SNAPSHOT_CHUNK_BYTES = 65536; // 64 KB binary chunks (~87 KB base64 JSON line)
 const BTL_CLIENT_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x63, 0x6C, 0x69, 0x65, 0x6E, 0x74, 0x2E, 0x63, 0x00]; // "btl_client.c\0"
 const BTL_POKEPARAM_TAG = [0x62, 0x74, 0x6C, 0x5F, 0x70, 0x6F, 0x6B, 0x65, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x2E, 0x63, 0x00]; // "btl_pokeparam.c\0"
+
+// Verified identical Overlay 167 addresses across Boundless Black 2 v1.0.8 & v1.0.9!
+const OV167_BASE           = 0x1998C0;
+const PLAYER_SELECT_ACTION = 0x021B23B9;
+const PLAYER_SELECT_FAINT  = 0x021B5FA5;
+const PLAYER_SELECT_CHANGE = 0x021B5FB1;
+const AI_SELECT_ACTION     = 0x021B59AD;
+const AI_SELECT_CHANGE     = 0x021B5FBD;
+const WAIT_STUB_PTR        = 0x0219A01F; // Native executable MOVS r0,#0; BX lr inside OV167
+const BTL_CALC_RAND        = 0x1DD84C;   // g_BattleCalculationWork.rand (MATHRandContext32)
 
 async function compressStateBytes(rawU8) {
   if (typeof CompressionStream === 'undefined') {
@@ -2591,10 +2717,20 @@ function createLockstepContext(msg, isInitiator) {
     slotLeadNames.set(r.fieldPosition, r.party[0]?.nickname || r.party[0]?.speciesName || 'Pokémon');
   }
 
+  const isNativeMulti = (msg.mode !== 'TRIPLE_3P' && rosterEntries.length === 2);
+  const myClientId = isInitiator ? 0 : 2;
+  const remClientId = isInitiator ? 2 : 0;
+  const partnerEntry = rosterEntries.find(r => r.playerId !== state.myPlayerId);
+
   return {
     battleId: msg.battleId,
     initiatorId: msg.initiatorId || participants[0],
     isInitiator,
+    nativeMulti: isNativeMulti,
+    myClientId,
+    remClientId,
+    partnerName: partnerEntry?.name || 'Đồng đội',
+    rngSeed: (Number(msg.rngSeed) || 0x20260606) >>> 0,
     mode: msg.mode || 'DOUBLE_2P',
     participants,
     playerNames,
@@ -2606,6 +2742,20 @@ function createLockstepContext(msg, isInitiator) {
     saltedToOrigPid: built.saltedToOrigPid,
     slotLeadNames,
     running: false,
+    // Native 2-Trainer Multi-Battle state (0-lag 60 FPS private menus + 4-byte action sync!)
+    ov167Patched: false,
+    clients: new Map(), // clientId (0|1|2) -> RAM base offset
+    outSeq: { 0: 0, 1: 0, 2: 0 },
+    inSeq: { 0: 0, 1: 0, 2: 0 },
+    inbox: { 0: new Map(), 1: new Map(), 2: new Map() },
+    prevSeq: { 0: 0, 1: 0, 2: 0 },
+    prevFn: { 0: 0, 1: 0, 2: 0 },
+    remWaitingKind: null,
+    aiWaitingKind: null,
+    turnRngCount: 0,
+    waitPartnerSinceMs: 0,
+    latestOwnBattleMons: new Map(), // origPid -> Uint8Array(220) live snapshot during battle
+    // 3P Triple Lockstep fallback state
     execSlice: 0,
     execSub: 0,
     nextSendSlice: 0,
@@ -2877,6 +3027,276 @@ function updateCoopTurnBanner(turnInfo, ls) {
   }
   ls.lastOwnerPid = turnInfo.ownerPid;
   ls.lastTurnSelecting = turnInfo.selecting;
+}
+
+function scanAllNativeMultiClients(heap, dv) {
+  const ramStart = state.mainMemPtr;
+  const map = new Map();
+  for (let off = 0x240000; off < 0x360000; off++) {
+    if (heap[ramStart + off] !== 0x62) continue;
+    let match = true;
+    for (let k = 1; k < BTL_CLIENT_TAG.length; k++) {
+      if (heap[ramStart + off + k] !== BTL_CLIENT_TAG[k]) { match = false; break; }
+    }
+    if (!match) continue;
+    const base = off + 0x18;
+    if (base + 0x1B8 < 4 * 1024 * 1024 && dv.getUint8(base + 0x124) > 0) {
+      map.set(dv.getUint8(base + 0x1AE), base);
+    }
+    off += 16;
+  }
+  return map;
+}
+
+function stampNativeMultiBattleRng(dv, rngSeed, stepNum) {
+  const lo = (Math.imul((rngSeed ^ stepNum) >>> 0, 0x9E3779B9) ^ 0xCAFEBABE) >>> 0;
+  const hi = (Math.imul((rngSeed + stepNum * 17) >>> 0, 0x85EBCA6B) ^ 0x12345678) >>> 0;
+  dv.setUint32(BTL_CALC_RAND + 0, lo, true);
+  dv.setUint32(BTL_CALC_RAND + 4, hi, true);
+  dv.setUint32(BTL_CALC_RAND + 8, 0x6C078965, true);
+  dv.setUint32(BTL_CALC_RAND + 12, 0x5D588B65, true);
+  dv.setUint32(BTL_CALC_RAND + 16, 0x00269EC3, true);
+  dv.setUint32(BTL_CALC_RAND + 20, 0x00000000, true);
+}
+
+function injectNativeMultiClient(dv, clientBase, pkt) {
+  const words = Array.isArray(pkt.words) ? pkt.words : [];
+  for (let i = 0; i < words.length && i < 3; i++) {
+    dv.setUint32(clientBase + 0x12C + i * 4, words[i] >>> 0, true);
+  }
+  dv.setUint32(clientBase + 0xE0, 0x02000000 + clientBase + 0x12C, true);
+  dv.setUint32(clientBase + 0xE4, Math.max(4, Math.min(12, pkt.sz || 4)), true);
+  dv.setUint8(clientBase + 0x1B0, 2); // CLIENT_MAIN_SEQUENCE_RETURN
+}
+
+function snapshotOwnNativeMultiParty(heap, dv, ls) {
+  const myB = ls.clients.get(ls.myClientId);
+  if (myB === undefined) return;
+  const partyPtr = dv.getUint32(myB + 0x120, true);
+  if (partyPtr < 0x02200000 || partyPtr >= 0x023F0000) return;
+  const pOff = partyPtr - 0x02000000;
+  const cnt = Math.min(6, dv.getUint8(pOff + 24));
+  for (let i = 0; i < cnt; i++) {
+    const btlMonPtr = dv.getUint32(pOff + i * 4, true);
+    if (btlMonPtr < 0x02200000 || btlMonPtr >= 0x023F0000) continue;
+    const btlMonOff = btlMonPtr - 0x02000000;
+    const srcMonPtr = dv.getUint32(btlMonOff + 0x00, true);
+    if (srcMonPtr < 0x02200000 || srcMonPtr >= 0x023F0000) continue;
+    const srcOff = srcMonPtr - 0x02000000;
+    const effPid = dv.getUint32(srcOff, true) >>> 0;
+    if (effPid === 0) continue;
+    const raw = heap.slice(state.mainMemPtr + srcOff, state.mainMemPtr + srcOff + 220);
+    // Sync current battle HP into raw 220-byte PokemonParam so mid-battle & end-of-battle HP always match!
+    const liveHp = dv.getUint16(btlMonOff + 0x10, true);
+    const liveMaxHp = dv.getUint16(btlMonOff + 0x0E, true);
+    const tmpDv = new DataView(raw.buffer, raw.byteOffset, 220);
+    const parsed = readFullPartyMon(tmpDv, 0);
+    if (parsed && liveMaxHp > 0 && liveHp <= liveMaxHp) {
+      if (parsed.sView.getUint16(6, true) !== liveHp) {
+        parsed.sView.setUint16(6, liveHp, true);
+        writeFullPartyMon(tmpDv, 0, parsed);
+      }
+      const restored = unsaltRawMonIfNeeded(raw, effPid, ls.saltedToOrigPid);
+      ls.latestOwnBattleMons.set(restored.pid, restored.raw);
+    }
+  }
+}
+
+function updateNativeMultiBanner(ls, modeKey, nowMs) {
+  let text = '⚔️ Đang giao đấu!';
+  let cls = '';
+  if (modeKey === 'INTRO') {
+    text = '🔴⚪ Cả 2 Trainer cùng tung Poké Ball!';
+  } else if (modeKey === 'MY_MOVE') {
+    text = '⚔️ Lượt bạn — chọn chiêu!';
+    cls = 'my-turn';
+  } else if (modeKey === 'MY_SWITCH') {
+    text = '🔄 Chọn Pokémon thay thế!';
+    cls = 'my-turn';
+  } else if (modeKey === 'WAIT_PARTNER') {
+    const waited = ls.waitPartnerSinceMs ? (nowMs - ls.waitPartnerSinceMs) : 0;
+    text = waited > 15000
+      ? `📶 Chờ ${ls.partnerName}... (bấm × để thoát)`
+      : `⏳ Chờ ${ls.partnerName} chọn chiêu...`;
+    cls = 'peer-turn';
+  }
+  const fullKey = `${modeKey}:${cls}:${text}`;
+  if (fullKey === ls.lastBannerKey) return;
+  ls.lastBannerKey = fullKey;
+  coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
+  if (cls) coopBattleLiveBar.classList.add(cls);
+  document.getElementById('coopBattleLiveText').textContent = text;
+  if (cls === 'my-turn') triggerHaptic('medium');
+}
+
+function tickNativeMultiBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
+  const ls = state.lockstep;
+  if (!ls || !ls.running || !state.core) return;
+
+  // Run native 60 FPS DS frame directly with THIS player's own controls (100% private bottom screen!)
+  state.core._runFrame(1, combinedKeys, touchBit, tx, ty);
+  drainSpuIntoRingBuffer(1, false);
+
+  const heap = syncCachedHeapViews();
+  const dv = cachedRamDv;
+  if (cachedTopRgba && cachedBotRgba) {
+    display.renderDualFrame(cachedTopRgba, cachedBotRgba);
+  }
+  if (!heap || !dv) return;
+
+  // 1. Patch Overlay 167 the instant BW2 loads it into RAM (identical offsets on v1.0.8 & v1.0.9!)
+  if (!ls.ov167Patched &&
+      dv.getUint16(OV167_BASE + 0x9AA, true) === 0xD005 &&
+      dv.getUint16(OV167_BASE + 0xE9E, true) === 0x2D00) {
+    dv.setUint16(OV167_BASE + 0xDE0, 0xE024, true); // SetupClientTrainer/Player loop for both ally Trainers!
+    if (ls.myClientId === 2) {
+      dv.setUint16(OV167_BASE + 0x9AA, 0x46C0, true); // CreateViewCore: NOP BEQ
+      dv.setUint16(OV167_BASE + 0x9AE, 0x2002, true); // CreateViewCore: MOVS r0, #2 -> ViewCore binds to Client 2!
+      dv.setUint16(OV167_BASE + 0xE9E, 0x2D02, true); // SetupAloneMulti: CMP r5, #2 -> Client 2 = PLAYER, Client 0 = AI!
+    }
+    ls.ov167Patched = true;
+  }
+
+  // Check if real 3D DS battle exited cleanly back to Overworld!
+  if (ls.clients.size === 3 && dv.getUint16(OV167_BASE + 0xDE0, true) !== 0xE024) {
+    state.wasInBattleOverlay = false;
+    finishCoopLockstepBattle();
+    return;
+  }
+  if (checkBattleOverlayEdge()) return;
+
+  // 2. Discover the 3 native BattleClients (Client 0 = Initiator, Client 1 = Enemy AI, Client 2 = Receiver)
+  if (ls.clients.size < 3) {
+    if (ls.ov167Patched) {
+      const found = scanAllNativeMultiClients(heap, dv);
+      if (found.size >= 3) ls.clients = found;
+    }
+    updateNativeMultiBanner(ls, 'INTRO', nowMs);
+    frameCounter++;
+    return;
+  }
+
+  // Periodically snapshot Receiver's live BattleMons so post-battle HP/PP/Status never get lost on Overworld exit!
+  if (!ls.isInitiator && (frameCounter & 3) === 0) {
+    snapshotOwnNativeMultiParty(heap, dv, ls);
+  }
+
+  // 3. Intercept remote human client (and on Receiver, intercept Enemy AI Client 1)
+  const remB = ls.clients.get(ls.remClientId);
+  const remSeq = dv.getUint8(remB + 0x1B0);
+  const remFn = dv.getUint32(remB + 0xD0, true);
+  if (remSeq === 1 && (remFn === AI_SELECT_ACTION || remFn === AI_SELECT_CHANGE)) {
+    ls.remWaitingKind = (remFn === AI_SELECT_ACTION) ? 'ACTION' : 'CHANGE';
+    dv.setUint32(remB + 0xD0, WAIT_STUB_PTR, true);
+  }
+
+  const aiB = ls.clients.get(1);
+  const aiSeq = dv.getUint8(aiB + 0x1B0);
+  const aiFn = dv.getUint32(aiB + 0xD0, true);
+  if (!ls.isInitiator) {
+    if (aiSeq === 1 && (aiFn === AI_SELECT_ACTION || aiFn === AI_SELECT_CHANGE)) {
+      ls.aiWaitingKind = (aiFn === AI_SELECT_ACTION) ? 'ACTION' : 'CHANGE';
+      dv.setUint32(aiB + 0xD0, WAIT_STUB_PTR, true);
+    }
+  } else {
+    // Initiator captures authoritative Enemy AI Client 1 decision on STRICT 1 -> 2 transition!
+    if (aiSeq === 2 && ls.prevSeq[1] === 1 && (ls.prevFn[1] === AI_SELECT_ACTION || ls.prevFn[1] === AI_SELECT_CHANGE)) {
+      const sz = Math.max(4, Math.min(12, dv.getUint32(aiB + 0xE4, true)));
+      const ptr = dv.getUint32(aiB + 0xE0, true) - 0x02000000;
+      const words = [];
+      for (let i = 0; i < sz; i += 4) words.push(dv.getUint32(ptr + i, true) >>> 0);
+      const cmdSeq = ++ls.outSeq[1];
+      const kind = (ls.prevFn[1] === AI_SELECT_ACTION) ? 'ACTION' : 'CHANGE';
+      sendP2p({ type: 'BATTLE_CLIENT_ACTION', battleId: ls.battleId, clientId: 1, cmdSeq, kind, sz, words }).catch(() => {});
+    }
+  }
+
+  // 4. Detect when MY local human client finishes PLAYER_SELECT_ACTION / FAINT / CHANGE (STRICT 1 -> 2!)
+  const myB = ls.clients.get(ls.myClientId);
+  const mySeq = dv.getUint8(myB + 0x1B0);
+  const myFn = dv.getUint32(myB + 0xD0, true);
+  const myPrevWasInteractive =
+    ls.prevFn[ls.myClientId] === PLAYER_SELECT_ACTION ||
+    ls.prevFn[ls.myClientId] === PLAYER_SELECT_FAINT ||
+    ls.prevFn[ls.myClientId] === PLAYER_SELECT_CHANGE;
+  if (mySeq === 2 && ls.prevSeq[ls.myClientId] === 1 && myPrevWasInteractive) {
+    const sz = Math.max(4, Math.min(12, dv.getUint32(myB + 0xE4, true)));
+    const ptr = dv.getUint32(myB + 0xE0, true) - 0x02000000;
+    const words = [];
+    for (let i = 0; i < sz; i += 4) words.push(dv.getUint32(ptr + i, true) >>> 0);
+    const cmdSeq = ++ls.outSeq[ls.myClientId];
+    const kind = (ls.prevFn[ls.myClientId] === PLAYER_SELECT_ACTION) ? 'ACTION' : 'CHANGE';
+    sendP2p({ type: 'BATTLE_CLIENT_ACTION', battleId: ls.battleId, clientId: ls.myClientId, cmdSeq, kind, sz, words }).catch(() => {});
+  }
+
+  // 5. Release Receiver's Enemy AI if Enemy-only fainted switch-in arrived
+  if (!ls.isInitiator && ls.aiWaitingKind) {
+    const nextAiSeq = ls.inSeq[1] + 1;
+    const aiPkt = ls.inbox[1].get(nextAiSeq);
+    if (aiPkt && (ls.aiWaitingKind === 'CHANGE' || !ls.remWaitingKind)) {
+      ls.inSeq[1] = nextAiSeq;
+      ls.inbox[1].delete(nextAiSeq);
+      ls.aiWaitingKind = null;
+      injectNativeMultiClient(dv, aiB, aiPkt);
+    }
+  }
+
+  // 6. Release waiting remote human client (and Receiver's Enemy AI together on normal turn ACTION!)
+  const myStillPickingAction = (mySeq === 1 && myFn === PLAYER_SELECT_ACTION);
+  if (ls.remWaitingKind) {
+    const nextRemSeq = ls.inSeq[ls.remClientId] + 1;
+    const remPkt = ls.inbox[ls.remClientId].get(nextRemSeq);
+    const needAiToo = (!ls.isInitiator && ls.remWaitingKind === 'ACTION' && ls.aiWaitingKind === 'ACTION');
+    const aiPkt = needAiToo ? ls.inbox[1].get(ls.inSeq[1] + 1) : true;
+    const canRelease = Boolean(remPkt && aiPkt && !(ls.remWaitingKind === 'ACTION' && myStillPickingAction));
+    if (canRelease) {
+      if (ls.remWaitingKind === 'ACTION') {
+        stampNativeMultiBattleRng(dv, ls.rngSeed, ++ls.turnRngCount);
+      }
+      ls.inSeq[ls.remClientId] = nextRemSeq;
+      ls.inbox[ls.remClientId].delete(nextRemSeq);
+      ls.remWaitingKind = null;
+      ls.waitPartnerSinceMs = 0;
+      injectNativeMultiClient(dv, remB, remPkt);
+      if (needAiToo) {
+        ls.inSeq[1]++;
+        ls.inbox[1].delete(ls.inSeq[1]);
+        ls.aiWaitingKind = null;
+        injectNativeMultiClient(dv, aiB, aiPkt);
+      }
+    }
+  }
+
+  // Save previous frame states for strict 1 -> 2 transition detection
+  ls.prevSeq[0] = dv.getUint8(ls.clients.get(0) + 0x1B0);
+  ls.prevSeq[1] = dv.getUint8(ls.clients.get(1) + 0x1B0);
+  ls.prevSeq[2] = dv.getUint8(ls.clients.get(2) + 0x1B0);
+  ls.prevFn[0] = dv.getUint32(ls.clients.get(0) + 0xD0, true);
+  ls.prevFn[1] = dv.getUint32(ls.clients.get(1) + 0xD0, true);
+  ls.prevFn[2] = dv.getUint32(ls.clients.get(2) + 0xD0, true);
+
+  // 7. Update clean non-blocking status pill
+  const curMySeq = ls.prevSeq[ls.myClientId];
+  const curMyFn = ls.prevFn[ls.myClientId];
+  if (curMySeq === 1 && curMyFn === PLAYER_SELECT_ACTION) {
+    ls.sawFirstMenu = true;
+    ls.waitPartnerSinceMs = 0;
+    updateNativeMultiBanner(ls, 'MY_MOVE', nowMs);
+  } else if (curMySeq === 1 && (curMyFn === PLAYER_SELECT_FAINT || curMyFn === PLAYER_SELECT_CHANGE)) {
+    ls.sawFirstMenu = true;
+    ls.waitPartnerSinceMs = 0;
+    updateNativeMultiBanner(ls, 'MY_SWITCH', nowMs);
+  } else if (ls.remWaitingKind) {
+    if (!ls.waitPartnerSinceMs) ls.waitPartnerSinceMs = nowMs;
+    updateNativeMultiBanner(ls, 'WAIT_PARTNER', nowMs);
+  } else {
+    ls.waitPartnerSinceMs = 0;
+    updateNativeMultiBanner(ls, ls.sawFirstMenu ? 'ANIMATING' : 'INTRO', nowMs);
+  }
+
+  frameCounter++;
+  noteGameSaveChanges(nowMs);
+  if (gameSaveDirty && nowMs >= gameSaveWriteAt) flushGameSave();
 }
 
 function tickLockstepBattleFrame(combinedKeys, touchBit, tx, ty, nowMs) {
@@ -3212,24 +3632,30 @@ async function finalizeGuestBattleSnapshot(ls, endMsg = null) {
   }
 }
 
-function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates) {
+function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates, expGained = 0) {
   if (!ls || ls.isInitiator || !state.core) return;
 
-  // 1. Read Guest's updated 220-byte Pokémon structs (real EXP, Level, HP, PP, Status!) out of post-battle RAM
+  // 1. Collect Guest's updated 220-byte Pokémon structs (real HP, PP, Status, Item, & EXP!)
   const updatedByPid = new Map();
   if (applyBattlePartyUpdates && ls.guestOwnPids && ls.guestOwnPids.size > 0) {
-    const heap = syncCachedHeapViews();
-    const dv = cachedRamDv;
-    const postPartyOff = dv ? locateSavePartyOff(dv) : null;
-    if (heap && dv && postPartyOff !== null) {
-      const postCount = Math.min(6, Math.max(0, dv.getUint32(postPartyOff + 4, true)));
-      for (let i = 0; i < postCount; i++) {
-        const off = postPartyOff + 8 + i * 220;
-        const effPid = dv.getUint32(off, true) >>> 0;
-        const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
-        const restoredMon = unsaltRawMonIfNeeded(raw, effPid, ls.saltedToOrigPid);
-        if (ls.guestOwnPids.has(restoredMon.pid)) {
-          updatedByPid.set(restoredMon.pid, restoredMon.raw);
+    if (ls.nativeMulti && ls.latestOwnBattleMons && ls.latestOwnBattleMons.size > 0) {
+      for (const [pid, raw] of ls.latestOwnBattleMons.entries()) {
+        if (ls.guestOwnPids.has(pid)) updatedByPid.set(pid, raw);
+      }
+    } else {
+      const heap = syncCachedHeapViews();
+      const dv = cachedRamDv;
+      const postPartyOff = dv ? locateSavePartyOff(dv) : null;
+      if (heap && dv && postPartyOff !== null) {
+        const postCount = Math.min(6, Math.max(0, dv.getUint32(postPartyOff + 4, true)));
+        for (let i = 0; i < postCount; i++) {
+          const off = postPartyOff + 8 + i * 220;
+          const effPid = dv.getUint32(off, true) >>> 0;
+          const raw = heap.slice(state.mainMemPtr + off, state.mainMemPtr + off + 220);
+          const restoredMon = unsaltRawMonIfNeeded(raw, effPid, ls.saltedToOrigPid);
+          if (ls.guestOwnPids.has(restoredMon.pid)) {
+            updatedByPid.set(restoredMon.pid, restoredMon.raw);
+          }
         }
       }
     }
@@ -3245,28 +3671,48 @@ function restoreGuestOverworldWithBattleExp(ls, applyBattlePartyUpdates) {
     state.wasInBattleOverlay = false;
   }
 
-  // 3. Apply Guest's real post-battle Pokémon updates (EXP, Level, HP, PP, Status!) into Guest's own SaveParty!
-  if (applyBattlePartyUpdates && ls.guestSavePartyOff !== null && ls.guestOrigSlots && updatedByPid.size > 0) {
+  // 3. Apply Guest's real post-battle Pokémon updates (HP, PP, Status + shared EXP with Level Cap!) into Guest's SaveParty!
+  let appliedExp = false;
+  if (applyBattlePartyUpdates && ls.guestSavePartyOff !== null && ls.guestOrigSlots) {
     const heap = syncCachedHeapViews();
     const dv = cachedRamDv;
     if (heap && dv) {
       for (let i = 0; i < ls.guestOrigSlots.length && i < 6; i++) {
         const orig = ls.guestOrigSlots[i];
         const nextBytes = updatedByPid.get(orig.pid) || orig.raw;
-        heap.set(nextBytes, state.mainMemPtr + ls.guestSavePartyOff + 8 + i * 220);
+        const dstOff = ls.guestSavePartyOff + 8 + i * 220;
+        heap.set(nextBytes, state.mainMemPtr + dstOff);
+        if (ls.nativeMulti && expGained > 0 && updatedByPid.has(orig.pid)) {
+          const parsed = readFullPartyMon(dv, dstOff);
+          if (parsed && awardBattleExpToPartyMon(parsed, expGained, state.activeLevelCap)) {
+            writeFullPartyMon(dv, dstOff, parsed);
+            appliedExp = true;
+          }
+        }
       }
       dv.setUint32(ls.guestSavePartyOff + 4, ls.guestOrigSlots.length, true);
     }
   }
+
+  if (applyBattlePartyUpdates && ls.nativeMulti && !appliedExp && ls.guestSavePartyOff !== null) {
+    state.lastGuestBattleRestore = {
+      battleId: ls.battleId,
+      savePartyOff: ls.guestSavePartyOff,
+      participatingPids: new Set(updatedByPid.keys()),
+      expApplied: false
+    };
+  } else {
+    state.lastGuestBattleRestore = null;
+  }
 }
 
-function finishCoopLockstepBattle() {
+function finishCoopLockstepBattle(expGained = 0) {
   const ls = state.lockstep;
   if (!ls) return;
   state.lockstep = null;
   state.inCoopLockstep = false;
   state.encounterPaused = false;
-  spriteOverlayCanvas.getContext('2d').clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
+  clearSpriteOverlay();
   coopBattleLiveBar.classList.add('hidden');
   coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
 
@@ -3275,10 +3721,10 @@ function finishCoopLockstepBattle() {
       restorePartyAfterCoopBattle();
     } else {
       state.activeBattle = null;
-      sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: ls.battleId, outcome: 'WIN' }).catch(() => {});
+      sendP2p({ type: 'BATTLE_CLIENT_FINISH', battleId: ls.battleId, outcome: 'WIN', expGained: 0 }).catch(() => {});
     }
   } else {
-    restoreGuestOverworldWithBattleExp(ls, true);
+    restoreGuestOverworldWithBattleExp(ls, true, expGained);
     state.activeBattle = null;
     pollBw2Ram(true);
     noteGameSaveChanges(performance.now());
@@ -3293,11 +3739,20 @@ function finishCoopLockstepBattle() {
 
 function abortCoopLockstepAndRestore(reasonMsg) {
   const ls = state.lockstep;
+  // If Initiator is mid-battle in Native 2P Multi-Battle when partner leaves, hand Client 2 back to native Ally AI so battle NEVER hangs!
+  if (ls && ls.nativeMulti && ls.isInitiator && ls.clients?.has(2) && state.core) {
+    const dv = cachedRamDv;
+    const c2 = ls.clients.get(2);
+    if (dv && c2 >= 0x200000 && dv.getUint32(c2 + 0xD0, true) === WAIT_STUB_PTR) {
+      dv.setUint32(c2 + 0xD0, ls.remWaitingKind === 'CHANGE' ? AI_SELECT_CHANGE : AI_SELECT_ACTION, true);
+    }
+  }
   state.lockstep = null;
+  state.lastGuestBattleRestore = null;
   state.inCoopLockstep = false;
   state.activeBattle = null;
   state.encounterPaused = false;
-  spriteOverlayCanvas.getContext('2d').clearRect(0, 0, spriteOverlayCanvas.width, spriteOverlayCanvas.height);
+  clearSpriteOverlay();
   coopTeamBackdrop.classList.add('hidden');
   coopBattleLiveBar.classList.add('hidden');
   coopBattleLiveBar.classList.remove('my-turn', 'peer-turn');
@@ -3462,8 +3917,24 @@ function handleP2pMessage(type, msg) {
     state.encounterPaused = false;
     lastRafTime = 0;
     frameAccumMs = 0;
-    document.getElementById('coopBattleLiveText').textContent = '⚔️ Đang vào trận Co-op 3D đồng bộ 2 máy!';
+    clearSpriteOverlay();
+    document.getElementById('coopBattleLiveText').textContent = ls.nativeMulti
+      ? '🔴⚪ Cả 2 Trainer cùng tung Poké Ball!'
+      : '⚔️ Đang vào trận Co-op 3D đồng bộ!';
     triggerHaptic('medium');
+  } else if (type === 'BATTLE_CLIENT_ACTION') {
+    const ls = state.lockstep;
+    if (!ls || ls.battleId !== msg.battleId || !ls.nativeMulti) {
+      if (msg.battleId) {
+        if (!earlySnapshotQueue.has(msg.battleId)) earlySnapshotQueue.set(msg.battleId, []);
+        earlySnapshotQueue.get(msg.battleId).push({ type, msg });
+      }
+      return;
+    }
+    const cid = msg.clientId | 0;
+    if (ls.inbox && ls.inbox[cid]) {
+      ls.inbox[cid].set(msg.cmdSeq | 0, msg);
+    }
   } else if (type === 'BATTLE_INPUT_SLICE') {
     const ls = state.lockstep;
     if (!ls || ls.battleId !== msg.battleId) return;
@@ -3471,9 +3942,37 @@ function handleP2pMessage(type, msg) {
       storeLockstepSlice(ls, msg.fromPlayerId, msg.sliceId | 0, msg.frames);
     }
   } else if (type === 'BATTLE_FINAL_RESULT') {
+    const expGained = Number(msg.expGained || msg.perPlayerReceipts?.[state.myPlayerId]?.expGained || 0);
     if (state.lockstep) {
-      finishCoopLockstepBattle();
+      finishCoopLockstepBattle(expGained);
     } else {
+      // If Receiver already exited battle 100ms before BATTLE_FINAL_RESULT brought expGained, apply EXP once now!
+      const gr = state.lastGuestBattleRestore;
+      if (gr && !gr.expApplied && gr.battleId === msg.battleId && expGained > 0 && state.core) {
+        gr.expApplied = true;
+        const heap = syncCachedHeapViews();
+        const dv = cachedRamDv;
+        if (heap && dv && gr.savePartyOff !== null) {
+          const cnt = Math.min(6, Math.max(0, dv.getUint32(gr.savePartyOff + 4, true)));
+          let changed = false;
+          for (let i = 0; i < cnt; i++) {
+            const off = gr.savePartyOff + 8 + i * 220;
+            const pid = dv.getUint32(off, true) >>> 0;
+            if (!gr.participatingPids.has(pid)) continue;
+            const parsed = readFullPartyMon(dv, off);
+            if (parsed && awardBattleExpToPartyMon(parsed, expGained, state.activeLevelCap)) {
+              writeFullPartyMon(dv, off, parsed);
+              changed = true;
+            }
+          }
+          if (changed) {
+            pollBw2Ram(true);
+            noteGameSaveChanges(performance.now());
+            flushGameSave();
+          }
+        }
+        state.lastGuestBattleRestore = null;
+      }
       state.inCoopLockstep = false;
       state.activeBattle = null;
       coopBattleLiveBar.classList.add('hidden');

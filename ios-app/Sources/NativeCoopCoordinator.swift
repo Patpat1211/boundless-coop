@@ -707,7 +707,7 @@ final class NativeCoopCoordinator: NSObject {
                 }
             }
 
-        case "BATTLE_SNAPSHOT_BEGIN", "BATTLE_SNAPSHOT_CHUNK", "BATTLE_SNAPSHOT_END", "BATTLE_INPUT_SLICE":
+        case "BATTLE_SNAPSHOT_BEGIN", "BATTLE_SNAPSHOT_CHUNK", "BATTLE_SNAPSHOT_END", "BATTLE_INPUT_SLICE", "BATTLE_CLIENT_ACTION":
             guard let b = activeBattle,
                   let bId = b["battleId"] as? String,
                   (msg["battleId"] as? String) == bId,
@@ -770,12 +770,14 @@ final class NativeCoopCoordinator: NSObject {
                   (msg["battleId"] as? String) == bId,
                   let parts = b["participants"] as? [String] else { return }
             let outcome = (msg["outcome"] as? String) ?? "WIN"
+            let expGained = (msg["expGained"] as? Int) ?? 0
             var receipts: [String: Any] = [:]
             for p in parts {
                 receipts[p] = [
                     "battleId": bId,
                     "playerId": p,
                     "outcome": outcome,
+                    "expGained": expGained,
                     "capturedPokemonForSave": (p == pid ? (msg["capturedPokemon"] as? [Any] ?? []) : [])
                 ]
             }
@@ -785,6 +787,7 @@ final class NativeCoopCoordinator: NSObject {
                         "type": "BATTLE_FINAL_RESULT",
                         "battleId": bId,
                         "outcome": outcome,
+                        "expGained": expGained,
                         "perPlayerReceipts": receipts
                     ])
                 }

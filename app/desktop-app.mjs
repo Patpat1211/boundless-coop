@@ -169,29 +169,45 @@ export async function startDesktopAppInstance(opts = {}) {
     fs.closeSync(fd);
     return out;
   }
+  function readDesktopRomVersionTag(romPath) {
+    try {
+      const fd = fs.openSync(romPath, 'r');
+      const hdr = Buffer.alloc(0x160);
+      fs.readSync(fd, hdr, 0, 0x160, 0);
+      fs.closeSync(fd);
+      const crc = hdr.readUInt16LE(0x15E);
+      if (crc === 0x6A5B) return 'v108';
+      if (crc === 0x5AB2) return 'v109';
+      return 'crc' + crc.toString(16).padStart(4, '0');
+    } catch {
+      return 'unknown';
+    }
+  }
   function resolveDesktopRom(useRaw = false, useVi = true) {
     const rootFiles = fs.readdirSync(ROOT_DIR).filter(f => f.toLowerCase().endsWith('.nds')).sort().reverse();
     if (!rootFiles.length) return null;
     const srcRom = path.join(ROOT_DIR, rootFiles[0]);
     const st = fs.statSync(srcRom);
+    const romVersion = readDesktopRomVersionTag(srcRom);
     const baseName = path.basename(rootFiles[0], path.extname(rootFiles[0]));
     const vpackPath = path.join(ROOT_DIR, 'patches', 'boundless-black-2-vi.vpack');
     const hasVpack = useVi && fs.existsSync(vpackPath);
 
     if (useRaw && !hasVpack) {
       return {
-        sig: `${rootFiles[0]}|raw|en`,
+        sig: `${rootFiles[0]}|${romVersion}|raw|en`,
         targetPath: srcRom,
         name: `${baseName} (ROM gốc)`,
         fileSize: st.size,
         bootSize: st.size,
-        mode: 'base-rom'
+        mode: 'base-rom',
+        romVersion
       };
     }
 
     const vpSize = hasVpack ? fs.statSync(vpackPath).size : 0;
     const variant = `${useRaw ? 'raw' : 'coop'}-${hasVpack ? 'vi' : 'en'}`;
-    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${vpSize}|${variant}|v250`;
+    const sig = `${rootFiles[0]}|${st.size}|${Math.floor(st.mtimeMs)}|${romVersion}|${vpSize}|${variant}|v260`;
     if (cachedRomInfo && cachedRomInfo.sig === sig && fs.existsSync(cachedRomInfo.targetPath)) {
       return cachedRomInfo;
     }
@@ -221,7 +237,8 @@ export async function startDesktopAppInstance(opts = {}) {
       name: `${baseName} (${tag})`,
       fileSize,
       bootSize: fileSize,
-      mode: variant
+      mode: variant,
+      romVersion
     };
     return cachedRomInfo;
   }
@@ -272,7 +289,7 @@ export async function startDesktopAppInstance(opts = {}) {
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, name: info.name, fileSize: info.fileSize, bootSize: info.bootSize, mode: info.mode }));
+      res.end(JSON.stringify({ ok: true, name: info.name, fileSize: info.fileSize, bootSize: info.bootSize, mode: info.mode, romVersion: info.romVersion }));
       return;
     }
 

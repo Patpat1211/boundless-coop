@@ -6,6 +6,8 @@ import { EventEmitter } from 'node:events';
 
 export const PROTOCOL_VERSION = 'bb2-coop-p2p-v1';
 export const EXPECTED_BASE_ROM_SHA256 = 'dccaf33cf2cc2585b2a0d097adc0a919725f3e3d8682f2622fe48d2c2b7ab711';
+export const EXPECTED_BASE_ROM_SHA256_V109 = '842e8504399baa7b73114fe6d5653d5235f4564ff76d8c04ce0439b61767cc6b';
+export const SUPPORTED_BASE_ROM_SHA256 = new Set([EXPECTED_BASE_ROM_SHA256, EXPECTED_BASE_ROM_SHA256_V109]);
 export const DEFAULT_TCP_PORT = 7777;
 export const DEFAULT_UDP_DISCOVERY_PORT = 7778;
 export const MAX_ACTIVE_PLAYERS = 3;
@@ -332,8 +334,8 @@ export class CoopRoomHost extends EventEmitter {
           socket.end();
           return;
         }
-        if (msg.romSha256 && msg.romSha256 !== this.romSha256) {
-          sendJson(socket, { type: 'REJECT', code: 'ROM_HASH_MISMATCH', message: 'Khác phiên bản ROM Boundless Black 2 v1.0.8' });
+        if (msg.romSha256 && msg.romSha256 !== this.romSha256 && !SUPPORTED_BASE_ROM_SHA256.has(msg.romSha256)) {
+          sendJson(socket, { type: 'REJECT', code: 'ROM_HASH_MISMATCH', message: 'Khác phiên bản ROM Boundless Black 2 (chỉ hỗ trợ v1.0.8 / v1.0.9)' });
           socket.end();
           return;
         }
@@ -536,7 +538,8 @@ export class CoopRoomHost extends EventEmitter {
       case 'BATTLE_SNAPSHOT_BEGIN':
       case 'BATTLE_SNAPSHOT_CHUNK':
       case 'BATTLE_SNAPSHOT_END':
-      case 'BATTLE_INPUT_SLICE': {
+      case 'BATTLE_INPUT_SLICE':
+      case 'BATTLE_CLIENT_ACTION': {
         const b = this.activeBattle;
         if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
         const fwd = { ...msg, fromPlayerId: sender.playerId };
@@ -579,16 +582,18 @@ export class CoopRoomHost extends EventEmitter {
         const b = this.activeBattle;
         if (!b || b.battleId !== msg.battleId || !b.participants.includes(sender.playerId)) break;
         const outcome = msg.outcome || 'WIN';
+        const expGained = Number(msg.expGained || 0);
         const perPlayerReceipts = {};
         for (const pid of b.participants) {
           perPlayerReceipts[pid] = {
             battleId: b.battleId,
             playerId: pid,
             outcome,
+            expGained,
             capturedPokemonForSave: pid === sender.playerId ? (msg.capturedPokemon || []) : []
           };
         }
-        const finalPayload = { battleId: b.battleId, outcome, perPlayerReceipts };
+        const finalPayload = { battleId: b.battleId, outcome, expGained, perPlayerReceipts };
         this.completedBattles.set(b.battleId, finalPayload);
         for (const pid of b.participants) {
           const p = this.players.get(pid);

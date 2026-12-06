@@ -7,6 +7,8 @@ import Compression
 /// Zero 512MB SHA-256 scans on launch — inspects 25KB NARC header in < 2ms and patches via APFS clonefile!
 enum RomAndSaveUtils {
     static let expectedRomSha256 = "dccaf33cf2cc2585b2a0d097adc0a919725f3e3d8682f2622fe48d2c2b7ab711"
+    static let expectedRomSha256V109 = "842e8504399baa7b73114fe6d5653d5235f4564ff76d8c04ce0439b61767cc6b"
+    static let supportedRomSha256: Set<String> = [expectedRomSha256, expectedRomSha256V109]
     static let dsvCookie = "|-DESMUME SAVE-|"
     static let dsvSnipPrefix = "|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:"
     static let dsvFooterLen = 122
@@ -209,13 +211,33 @@ enum RomAndSaveUtils {
         return result
     }
 
+    /// Fast 0.001ms ROM version identifier via NDS Header CRC-16 (offset 0x15E).
+    /// v1.0.8 = 0x6A5B, v1.0.9 = 0x5AB2, future versions = crcXXXX.
+    static func readRomVersionTag(sourceURL: URL) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: sourceURL) else { return "unknown" }
+        defer { try? fh.close() }
+        let hdr = fh.readData(ofLength: 0x160)
+        guard hdr.count >= 0x160 else { return "unknown" }
+        let crc = readU16LE(hdr, 0x15E)
+        if crc == 0x6A5B { return "v108" }
+        if crc == 0x5AB2 { return "v109" }
+        return String(format: "crc%04x", crc)
+    }
+
     /// Instant Universal Co-op Patcher for Boundless Black 2 v1.0.8, v1.0.9, and future updates.
-    /// Caches result keyed by source file size + mtime so subsequent launches take 0.001s!
-    static func prepareUniversalCoopRom(sourceURL: URL, cacheDir: URL) -> (url: URL, mode: String) {
+    /// Applies bundled full Radical Red Double Tactics `.vpack` (1,062+ NPCs, 0 relocation) for v1.0.8 & v1.0.9,
+    /// with automatic NITRO-FS fallback for v1.0.10+. Cached by size + mtime so launches take 0.001s!
+    static func prepareUniversalCoopRom(
+        sourceURL: URL,
+        cacheDir: URL,
+        coopVpackV108: URL? = nil,
+        coopVpackV109: URL? = nil
+    ) -> (url: URL, mode: String) {
         let attr = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)) ?? [:]
         let srcSize = (attr[.size] as? UInt64) ?? 0
         let srcMtime = Int(((attr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|v221"
+        let romVer = readRomVersionTag(sourceURL: sourceURL)
+        let signature = "\(sourceURL.lastPathComponent)|\(srcSize)|\(srcMtime)|\(romVer)|v260"
 
         let destURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-Coop-Ready.meta")
@@ -224,6 +246,23 @@ enum RomAndSaveUtils {
            savedSig == signature,
            FileManager.default.fileExists(atPath: destURL.path) {
             return (destURL, "coop-patched-copy")
+        }
+
+        // Fast-path: Apply full Radical Red 1,062-NPC Double Tactics VPKZ in < 25ms for v1.0.8 / v1.0.9!
+        let matchedVpack: URL? = (romVer == "v109") ? coopVpackV109 : (romVer == "v108" ? coopVpackV108 : nil)
+        if let vpk = matchedVpack, FileManager.default.fileExists(atPath: vpk.path) {
+            let tmpURL = destURL.appendingPathExtension("tmp")
+            try? FileManager.default.removeItem(at: tmpURL)
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: tmpURL)
+                if applyVietnameseVpackInPlace(romURL: tmpURL, vpackURL: vpk) {
+                    try? FileManager.default.removeItem(at: destURL)
+                    try FileManager.default.moveItem(at: tmpURL, to: destURL)
+                    try? Data(signature.utf8).write(to: metaURL, options: .atomic)
+                    return (destURL, "coop-patched-copy")
+                }
+            } catch {}
+            try? FileManager.default.removeItem(at: tmpURL)
         }
 
         guard let inHandle = try? FileHandle(forReadingFrom: sourceURL) else {
@@ -472,13 +511,21 @@ enum RomAndSaveUtils {
         }
     }
 
-    /// Applies VPKZ Vietnamese localization (NFTR fonts + Gen 5 text NARCs) 100% IN-PLACE onto a cached copy.
-    static func prepareLocalizedRom(sourceURL: URL, cacheDir: URL, useCoop: Bool, useVietnamese: Bool, vpackURL: URL?) -> (url: URL, mode: String) {
+    /// Applies Co-op Radical Red Double Tactics + VPKZ Vietnamese localization 100% IN-PLACE onto a cached copy.
+    static func prepareLocalizedRom(
+        sourceURL: URL,
+        cacheDir: URL,
+        useCoop: Bool,
+        useVietnamese: Bool,
+        vpackURL: URL?,
+        coopVpackV108: URL? = nil,
+        coopVpackV109: URL? = nil
+    ) -> (url: URL, mode: String) {
         if !useCoop && !useVietnamese {
             return (sourceURL, "base-rom")
         }
         let basePrepared: (url: URL, mode: String) = useCoop
-            ? prepareUniversalCoopRom(sourceURL: sourceURL, cacheDir: cacheDir)
+            ? prepareUniversalCoopRom(sourceURL: sourceURL, cacheDir: cacheDir, coopVpackV108: coopVpackV108, coopVpackV109: coopVpackV109)
             : (sourceURL, "base-rom")
 
         guard useVietnamese, let vpackURL = vpackURL, FileManager.default.fileExists(atPath: vpackURL.path) else {
@@ -492,7 +539,8 @@ enum RomAndSaveUtils {
         let vpSize = (vpAttr?[.size] as? UInt64) ?? 0
 
         let variantTag = useCoop ? "coop-vi" : "raw-vi"
-        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(variantTag)|v250"
+        let romVer = readRomVersionTag(sourceURL: sourceURL)
+        let sig = "\(basePrepared.url.lastPathComponent)|\(fSize)|\(mtime)|\(vpSize)|\(romVer)|\(variantTag)|v260"
         let destURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).nds")
         let metaURL = cacheDir.appendingPathComponent("Boundless-\(variantTag).meta")
 

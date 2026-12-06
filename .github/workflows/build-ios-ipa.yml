@@ -23,12 +23,11 @@ jobs:
           cp src/core/desmume/nds.js ios-app/WebBundle/core/nds.js
           cp src/core/desmume/nds.wasm ios-app/WebBundle/core/nds.wasm
           cp -R src/core/desmume/source ios-app/WebBundle/core/source
-          if [ -f patches/boundless-black-2-v1.0.8-coop.bps ]; then
-            cp patches/boundless-black-2-v1.0.8-coop.bps ios-app/WebBundle/patches/
-          fi
-          if [ -f patches/boundless-black-2-vi.vpack ]; then
-            cp patches/boundless-black-2-vi.vpack ios-app/WebBundle/patches/
-          fi
+          for f in patches/*.bps patches/*.vpack; do
+            if [ -f "$f" ]; then
+              cp "$f" ios-app/WebBundle/patches/
+            fi
+          done
 
       - name: Generate Xcode project via XcodeGen
         run: |

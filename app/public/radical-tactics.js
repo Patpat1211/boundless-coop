@@ -357,3 +357,54 @@ export function applyRadicalRedEnemyScaling(dv, btlInfo, difficulty, readFullPar
 
   return applied > 0;
 }
+
+/**
+ * Awards post-battle EXP cleanly to a Receiver's participating non-fainted Pokémon in Native 2-Trainer Multi-Battle,
+ * recalculating exact Gen 5 level + stats while honoring the active Level Cap.
+ */
+export function awardBattleExpToPartyMon(mon, expDelta, levelCap = null) {
+  if (!speciesStatsTable || !mon || !(expDelta > 0)) return false;
+  const curHp = mon.sView.getUint16(6, true);
+  if (curHp === 0) return false;
+  const iv32 = mon.uView.getUint32(48, true);
+  if (((iv32 >>> 30) & 1) !== 0) return false; // Skip Eggs
+  const base = speciesStatsTable[mon.species];
+  if (!base) return false;
+
+  const growthRate = base[6];
+  const oldLv = mon.stats[4];
+  const oldExp = mon.uView.getUint32(8, true);
+  const maxLv = (levelCap && levelCap < 100 && oldLv <= levelCap) ? levelCap : 100;
+  const maxExp = calcExpForLevel(growthRate, maxLv);
+  const newExp = Math.min(maxExp, oldExp + Math.floor(expDelta));
+  if (newExp <= oldExp) return false;
+
+  let newLv = oldLv;
+  while (newLv < maxLv && newExp >= calcExpForLevel(growthRate, newLv + 1)) {
+    newLv++;
+  }
+  mon.uView.setUint32(8, newExp >>> 0, true);
+  if (newLv > oldLv) {
+    const ivs = [
+      iv32 & 31, (iv32 >>> 5) & 31, (iv32 >>> 10) & 31,
+      (iv32 >>> 15) & 31, (iv32 >>> 20) & 31, (iv32 >>> 25) & 31
+    ];
+    const evs = [
+      mon.unshuf[16], mon.unshuf[17], mon.unshuf[18],
+      mon.unshuf[19], mon.unshuf[20], mon.unshuf[21]
+    ];
+    const nature = mon.unshuf[57] % 25;
+    const oldMaxHp = mon.sView.getUint16(8, true);
+    const ns = calcGen5Stats(base, newLv, ivs, evs, nature);
+    const hpGain = Math.max(0, ns[0] - oldMaxHp);
+    mon.stats[4] = newLv;
+    mon.sView.setUint16(6, Math.min(ns[0], curHp + hpGain), true);
+    mon.sView.setUint16(8, ns[0], true);
+    mon.sView.setUint16(10, ns[1], true);
+    mon.sView.setUint16(12, ns[2], true);
+    mon.sView.setUint16(14, ns[3], true);
+    mon.sView.setUint16(16, ns[4], true);
+    mon.sView.setUint16(18, ns[5], true);
+  }
+  return true;
+}

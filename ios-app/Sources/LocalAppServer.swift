@@ -28,7 +28,7 @@ final class LocalAppServer {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let readme = docs.appendingPathComponent("HUONG_DAN_BO_ROM_VAO_DAY.txt")
         if !FileManager.default.fileExists(atPath: readme.path) {
-            let txt = "Bạn có thể chép file Boundless Black 2 v1.0.8.nds và file .sav / .dsv vào thư mục này, hoặc bấm nút 'Chọn file .nds' ngay bên trong ứng dụng Boundless Co-op.\n"
+            let txt = "Bạn có thể chép file Boundless Black 2 v1.0.8.nds hoặc v1.0.9.nds và file .sav / .dsv vào thư mục này, hoặc bấm nút 'Chọn file .nds' ngay bên trong ứng dụng Boundless Co-op.\n"
             try? Data(txt.utf8).write(to: readme, options: .atomic)
         }
         coordinator.onEventForUi = { [weak self] ev, data in
@@ -163,7 +163,8 @@ final class LocalAppServer {
                 "name": prepared.displayName,
                 "fileSize": prepared.fileSize,
                 "bootSize": prepared.bootSize,
-                "mode": prepared.mode
+                "mode": prepared.mode,
+                "romVersion": prepared.romVersion
             ])
             return
         }
@@ -448,6 +449,7 @@ final class LocalAppServer {
         let fileSize: Int
         let bootSize: Int
         let mode: String
+        let romVersion: String
     }
 
     private let romPrepLock = NSLock()
@@ -472,20 +474,26 @@ final class LocalAppServer {
         }
 
         let srcMtime = Int(((srcAttr[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970)
-        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v250"
+        let romVer = RomAndSaveUtils.readRomVersionTag(sourceURL: ndsUrl)
+        let sig = "\(ndsUrl.lastPathComponent)|\(srcSize)|\(srcMtime)|\(romVer)|\(useRaw ? "raw" : "coop")|\(useVi ? "vi" : "en")|v260"
 
         // RAM fast-path: 0.001ms lookup for every /api/rom-chunk call!
         if let hit = cachedPrepared, hit.sig == sig, FileManager.default.fileExists(atPath: hit.info.url.path) {
             return hit.info
         }
 
-        let vpackUrl = Bundle.main.resourceURL?.appendingPathComponent("WebBundle/patches/boundless-black-2-vi.vpack")
+        let patchDir = Bundle.main.resourceURL?.appendingPathComponent("WebBundle/patches")
+        let vpackUrl = patchDir?.appendingPathComponent("boundless-black-2-vi.vpack")
+        let coopV8 = patchDir?.appendingPathComponent("boundless-black-2-v1.0.8-coop.vpack")
+        let coopV9 = patchDir?.appendingPathComponent("boundless-black-2-v1.0.9-coop.vpack")
         let result = RomAndSaveUtils.prepareLocalizedRom(
             sourceURL: ndsUrl,
             cacheDir: cachesDir,
             useCoop: !useRaw,
             useVietnamese: useVi,
-            vpackURL: vpackUrl
+            vpackURL: vpackUrl,
+            coopVpackV108: coopV8,
+            coopVpackV109: coopV9
         )
         let serveUrl = result.url
         let mode = result.mode
@@ -505,7 +513,8 @@ final class LocalAppServer {
             displayName: "\(cleanBaseName) (\(tag))",
             fileSize: fileSize,
             bootSize: bootSize,
-            mode: mode
+            mode: mode,
+            romVersion: romVer
         )
         cachedPrepared = (sig, info)
         return info
